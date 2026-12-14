@@ -193,6 +193,32 @@ function turnoverLeaders(dayMap, excludeIds, n = UNIVERSE_LEADERS_N) {
   return rows.slice(0, n).map(r => ({ id: r.id, name: r.name, sector: '成交熱門', auto: true, leader: true }));
 }
 let _universeInfo = { mode: 'base', base: 0, auto: 0, leaders: 0 };
+// ── 掃描速度與穩定性 ──────────────────────────────────────────────────────
+// 先前：擴大母體後一輪要抓上千個官方月份頁（被限流）→ 跑很久、部分股票抓不到就從清單消失。
+// 現在：
+//   ・優先序：持倉／正在看／追蹤中訊號 → 內建清單 → 法人追蹤 → 成交熱門
+//   ・月數分級：核心 14 個月、法人追蹤 9 個月、成交熱門 7 個月
+//   ・時間預算：成交熱門屬「加分母體」，掃描超過 4 分鐘或官方來源限流中就略過剩下的
+//   ・抓不到就沿用上一輪的資料（標示資料日期，過期照樣擋推薦），不讓股票消失
+//   ・成交熱門檔數依上一輪表現自動調整（慢或失敗多就減、順就加）
+const SCAN_LEADER_BUDGET_MS = 4 * 60 * 1000;
+function scanStats() { try { return JSON.parse(localStorage.getItem('scan-stats') || 'null'); } catch { return null; } }
+function adaptiveLeadersN() {
+  const st = scanStats();
+  if (!st) return 30;
+  const bad = st.total ? (st.failed + st.skipped) / st.total : 0;
+  let n = st.leadersN ?? 30;
+  if (st.durSec > 420 || bad > 0.15) n -= 20;
+  else if (st.durSec < 240 && bad < 0.05) n += 10;
+  return Math.max(0, Math.min(UNIVERSE_LEADERS_N, n));
+}
+function scanPriorityIds() {
+  const ids = new Set();
+  try { if (currentStockId) ids.add(currentStockId); } catch {}
+  try { for (const h of getHoldings()) ids.add(h.id); } catch {}
+  try { for (const t of getAiSignals()) if (t.status === 'open' || t.status === 'pending') ids.add(t.id); } catch {}
+  return ids;
+}
 async function runScan() {
 
   // 掃描範圍 = 正式清單 + 法人自動追蹤清單（全市場粗篩自動納入，不必手動加）＋（wide）成交熱門股
@@ -205,14 +231,20 @@ async function runScan() {
     try {
       const day = await fetchTWDayAll();
       const ex = new Set([...baseIds, ...autos.map(a => a.id)]);
-      leaders = turnoverLeaders(day, ex);
+      leaders = turnoverLeaders(day, ex, adaptiveLeadersN());
       // 產業別：有公司基本資料就補上，沒有就誠實標「成交熱門」
       try { const info = await fetchCompanyInfo(); if (info) for (const l of leaders) { const c = info[l.id]; if (c?.sector) l.sector = c.sector; if (c?.name) l.name = c.name; } } catch {}
     } catch {}
   }
   _universeInfo = { mode: uMode, base: baseList.length, auto: autos.length, leaders: leaders.length };
+  const prio = scanPriorityIds();
+  const tierOf = s => prio.has(s.id) ? 0 : s.leader ? 3 : s.auto ? 2 : 1;
+  const monthsOf = t => t === 3 ? 7 : t === 2 ? 9 : 14;
   const stocks = [...baseList, ...autos, ...leaders];
-  allStocks = stocks.map(s => ({ ...s, ohlcv: [], analysis: null, reversal: null }));
+  // 上一輪成功的資料留著備用：這輪抓不到就沿用，不讓股票從清單消失
+  const prevById = new Map((allStocks || []).filter(s => s.ohlcv?.length >= 20 && s.analysis).map(s => [s.id, s]));
+  const scanStart = Date.now();
+  allStocks = stocks.map(s => ({ ...s, ohlcv: [], analysis: null, reversal: null, _tier: tierOf(s) }));
   // 上櫃股預先標記市場別，跳過「先試上市再試上櫃」的空探（100 檔時差很多）
   allStocks.forEach(s => {
     if (s.mkt === 'tpex') {
@@ -373,14 +405,19 @@ async function runScan() {
   }).catch(() => {});
 
   // 並行掃描（5 個 worker 同時抓，取代逐檔串行 + 300ms 延遲 → 快 5-8 倍）
-  const queue = [...allStocks];
+  const queue = [...allStocks].sort((a, b) => a._tier - b._tier);
   const total = allStocks.length;
-  let done = 0;
+  let done = 0, skipped = 0;
   async function scanWorker() {
     while (queue.length) {
       const s = queue.shift();
+      // 加分母體（成交熱門）超出時間預算或官方限流中 → 這輪略過，不拖慢整體
+      if (s._tier === 3) {
+        let th = { paused: false }; try { th = histThrottleStatus(); } catch {}
+        if (Date.now() - scanStart > SCAN_LEADER_BUDGET_MS || th.paused) { s._skipped = true; skipped++; done++; continue; }
+      }
       try {
-        const ohlcv = await fetchStockOHLCV(s.id, currentTF, currentTF === '1d' ? '6mo' : '2y');
+        const ohlcv = await fetchStockOHLCV(s.id, currentTF, currentTF === '1d' ? '6mo' : '2y', { months: monthsOf(s._tier) });
         s.ohlcv = ohlcv;
         if (ohlcv.length >= 20) {
           s.analysis = calculateScore(ohlcv);
@@ -405,12 +442,13 @@ async function runScan() {
   await Promise.all(Array.from({ length: 8 }, scanWorker));
 
   // 第一輪失敗的個股再重試一次（免費 proxy 偶發逾時很常見，重試通常就會成功）
-  const failed = allStocks.filter(s => !s.ohlcv?.length);
+  // 加分母體（成交熱門）不重試：抓不到就這輪不列，避免拖長掃描
+  const failed = allStocks.filter(s => !s.ohlcv?.length && s._tier !== 3);
   if (failed.length) {
     setScanProgress(99, `重試 ${failed.length} 檔載入失敗個股...`);
     for (const s of failed) {
       try {
-        const ohlcv = await fetchStockOHLCV(s.id, currentTF, currentTF === '1d' ? '6mo' : '2y');
+        const ohlcv = await fetchStockOHLCV(s.id, currentTF, currentTF === '1d' ? '6mo' : '2y', { months: monthsOf(s._tier) });
         s.ohlcv = ohlcv;
         if (ohlcv.length >= 20) {
           s.analysis = calculateScore(ohlcv);
@@ -419,6 +457,18 @@ async function runScan() {
       } catch {}
     }
     renderDashboard();
+  }
+  // 沿用上一輪資料：仍抓不到的股票掛回上一輪成功的 K 線與分析（標示沿用；過期照樣被推薦門檻擋下）
+  let carried = 0;
+  for (const s of allStocks) {
+    if (s.ohlcv?.length) continue;
+    const p = prevById.get(s.id);
+    if (p) { s.ohlcv = p.ohlcv; s.analysis = p.analysis; s.reversal = p.reversal; s._carried = true; carried++; }
+  }
+  // 成交熱門抓不到又沒有舊資料 → 這輪不列（它們是加分母體，不該變成「無資料」的雜訊）
+  const leaderFail = allStocks.filter(s => s._tier === 3 && !s.ohlcv?.length).length;
+  allStocks = allStocks.filter(s => s._tier !== 3 || s.ohlcv?.length);
+  {
     const still = allStocks.filter(s => !s.ohlcv?.length);
     if (still.length) {
       // 歷史 K 線抓不到 → 至少掛上官方當日行情，個股頁還能看到價格
@@ -430,6 +480,15 @@ async function runScan() {
       showToast(`⚠ ${still.length} 檔歷史資料載入失敗：${still.slice(0, 5).map(x => x.name).join('、')}${still.length > 5 ? '…' : ''}${why ? `。原因：${why}` : '（價格改用官方行情，下輪自動重試）'}`, 'error');
     }
   }
+
+  // 掃描統計：下一輪成交熱門檔數依此自動調整；資料更新度列顯示
+  try {
+    const failedN = allStocks.filter(s => !s.ohlcv?.length).length + leaderFail;
+    const st = { at: Date.now(), durSec: Math.round((Date.now() - scanStart) / 1000), total, ok: allStocks.filter(s => s.analysis && !s._carried).length,
+                 failed: failedN, skipped, carried, leadersN: _universeInfo.leaders };
+    localStorage.setItem('scan-stats', JSON.stringify(st));
+    Object.assign(_universeInfo, { skipped, carried, failed: failedN, durSec: st.durSec, leadersKept: allStocks.filter(s => s._tier === 3).length });
+  } catch {}
 
   // 資料過期重抓：有資料但停在數個交易日前者，清「最後一根 K 之後」的快取後全部重抓
   // （先前只抓前 30 檔、只清當月快取 → 停在上個月底的股票永遠補不上）
@@ -5549,6 +5608,8 @@ async function refreshLivePrices() {
         ofPersist(need);
       } catch {}
       checkStopProximity();      // 持倉逼近/跌破停損 → 盤中即時警報（每檔每日一次）
+      try { checkTargetHits(); } catch {}     // 持倉到停利 → 賣一半、停損移到成本
+      try { checkEntryZoneHits(); } catch {}  // A 級標的進入掛買區 → 現在可以買
       try { notifyDayTradeTriggers(); } catch {}   // 當沖 ORB 觸發 → 立即可掛單的價格
       try { settleDayTrades(); } catch {}          // 當沖紙上交易即時結算（止盈/止損）
       if (currentPage === 'daytrade') { try { renderDayOpen(); } catch {} }
@@ -5937,7 +5998,7 @@ const SYNC_KEYS = [
   'trade-journal', 'exdiv-hist', 'auto-stocks', 'backtest-result',
   'capital', 'max-accept-loss', 'finmind-token',
   'tg-token', 'tg-chatid', 'tg-enabled', 'tg-sig', 'tg-event', 'tg-focus',
-  'bull-threshold', 'bear-threshold', 'refresh-interval', 'timeframe', 'ohlcv-src', 'universe-mode', 'fam-daily', 'fam-daily-res',
+  'bull-threshold', 'bear-threshold', 'refresh-interval', 'timeframe', 'ohlcv-src', 'universe-mode', 'scan-stats', 'fam-daily', 'fam-daily-res',
   'notif-bull-thr', 'notif-bear-thr', 'signal-master',
   // 近期新增的設定與學習鍵 —— 匯出／匯入與換裝置都要帶到
   'edge-gate', 'signal-volume', 'host-mode', 'tg-inbound',
@@ -6015,7 +6076,7 @@ function dataFreshnessHTML() {
   const rows = dataFreshness();
   const col = v => v === true ? 'var(--bull)' : v === false ? 'var(--yellow)' : 'var(--text3)';
   const u = _universeInfo;
-  return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="font-size:0.84rem;font-weight:800">🕒 資料更新度</span><span style="font-size:0.68rem;color:var(--text3)">掃描母體 ${u.base + u.auto + u.leaders} 檔（內建 ${u.base}＋法人追蹤 ${u.auto}＋成交熱門 ${u.leaders}；${u.mode === 'wide' ? '擴大模式' : '基本模式'}）</span><button class="btn-ghost" style="margin-left:auto;padding:3px 10px;font-size:0.68rem" onclick="forceRefreshAll()">🔄 全部重抓</button></div>
+  return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span style="font-size:0.84rem;font-weight:800">🕒 資料更新度</span><span style="font-size:0.68rem;color:var(--text3)">掃描母體 ${u.base + u.auto + u.leaders} 檔（內建 ${u.base}＋法人追蹤 ${u.auto}＋成交熱門 ${u.leaders}；${u.mode === 'wide' ? '擴大模式' : '基本模式'}）${u.durSec != null ? `・上輪 ${Math.floor(u.durSec / 60)} 分 ${u.durSec % 60} 秒${u.carried ? `・沿用舊資料 ${u.carried} 檔` : ''}${u.skipped ? `・略過 ${u.skipped} 檔（時間預算）` : ''}${u.failed ? `・抓不到 ${u.failed} 檔` : ''}` : ''}</span><button class="btn-ghost" style="margin-left:auto;padding:3px 10px;font-size:0.68rem" onclick="forceRefreshAll()">🔄 全部重抓</button></div>
     <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:6px">${rows.map(r => `<span title="${r.note}" style="font-size:0.68rem;padding:3px 8px;border-radius:10px;border:1px solid ${col(r.ok)}55;color:${col(r.ok)};background:${col(r.ok)}12">${r.name}：<span style="color:var(--text2)">${r.val}</span></span>`).join('')}</div>`;
 }
 async function forceRefreshAll() {
@@ -8557,6 +8618,7 @@ function notifyPreOpenSend(b, manual) {
   const L = [];
   L.push(`🌅 盤前簡報　${b.date}${manual ? '（手動發送）' : ' 08:30'}`);
   L.push('');
+  try { const ab = actionBlockLines(); L.push(...ab.lines); L.push(''); L.push('—— 參考資訊 ——'); } catch {}
   L.push(`【昨日收盤】${b.twii?.price != null ? `加權 ${b.twii.price.toFixed(0)}（${b.twii.chg1 >= 0 ? '+' : ''}${b.twii.chg1?.toFixed(2) ?? '--'}%）｜` : ''}研判${b.regime}（${b.norm > 0 ? '+' : ''}${b.norm}）｜掃描池 多 ${b.bullN} / 空 ${b.bearN} / 共 ${b.total}`);
   if (b.us.length) L.push(`【美股夜盤】${b.us.join('・')}${b.vix?.price != null ? `｜VIX ${b.vix.price.toFixed(1)}` : ''}`);
   (() => { const dv = derivsSummary(); if (dv) L.push(`【期貨籌碼】${dv.parts.join('｜')}`); })();
@@ -8666,6 +8728,107 @@ function notifyDailyBriefSend(b, manual) {
   ]);
 }
 
+// ── Telegram「現在要做什麼」：每則報告最上面，一行一個動作 ───────────────────
+// 使用者回饋：訊息不夠直白。原則：先講動作（賣／賣一半／買／等），再講價位與張數，理由最多一句。
+function lotsTxt(p) { const sz = p?.sizing; return sz ? (sz.shares > 0 ? `${sz.shares} 張` : sz.oddLot ? `零股 ${sz.oddLot} 股` : '') : ''; }
+function actionBlockLines(opts = {}) {
+  const tomorrow = !!opts.tomorrow;
+  const L = [];
+  const head = tomorrow ? '📌 明天要做什麼' : '📌 現在要做什麼';
+  const rows = [];
+  let holdN = 0;
+  // 持倉：出場 > 到停利賣一半 > 留意
+  for (const h of getHoldings()) {
+    let r = null; try { r = checkHoldingExit(h); } catch {}
+    if (!r) continue;
+    const px = r.price ?? allStocks.find(x => x.id === h.id)?.analysis?.price;
+    const pxT = px != null ? `現價 ${(+px).toFixed(2)}` : '';
+    if (r.level === 'exit') rows.push({ o: 0, t: `🔴 賣出 ${h.name}(${h.id})：${pxT}｜${String(r.reasons?.[0] || '結構轉弱').split('（')[0]}` });
+    else if (h.t1 && px != null && px >= h.t1 * 0.995 && !h.halfTaken) rows.push({ o: 1, t: `🟡 賣一半 ${h.name}(${h.id})：${pxT} 已到停利 ${h.t1}｜剩下的停損移到成本 ${h.entry}` });
+    else if (r.level === 'watch') rows.push({ o: 2, t: `👀 留意 ${h.name}(${h.id})：${pxT}｜跌破 ${h.stop} 就賣` });
+    else holdN++;
+  }
+  // 新買點
+  let picks = [];
+  try { const inH = new Set(getHoldings().map(h => h.id)); picks = computeEntrySignals().filter(pk => !inH.has(pk.s.id)).slice(0, 5); } catch {}
+  for (const pk of picks) {
+    const { s, p } = pk;
+    const px = s.analysis?.price;
+    const lots = lotsTxt(p);
+    const tgt = p.holdOn ? `續抱（跌破 ${p.trail} 出場）` : `${p.t1}`;
+    if (tomorrow) rows.push({ o: 3, t: `🟢 明天掛買 ${s.name}(${s.id})：${p.lo}~${p.hi}${lots ? `｜${lots}` : ''}｜停損 ${p.stop}｜停利 ${tgt}` });
+    else if (px != null && px >= p.lo * 0.998 && px <= p.hi) rows.push({ o: 3, t: `🟢 可以買 ${s.name}(${s.id})：現價 ${px.toFixed(2)} 在掛買區內 → 限價 ${p.hi} 以下買${lots ? ` ${lots}` : ''}｜停損 ${p.stop}｜停利 ${tgt}` });
+    else if (px != null && px > p.hi) rows.push({ o: 4, t: `⏳ 等回檔 ${s.name}(${s.id})：現價 ${px.toFixed(2)} 高於掛買區 → 回到 ${p.hi} 以下才買${lots ? ` ${lots}` : ''}｜停損 ${p.stop}｜停利 ${tgt}` });
+    else rows.push({ o: 3, t: `🟢 掛買 ${s.name}(${s.id})：${p.lo}~${p.hi}${lots ? `｜${lots}` : ''}｜停損 ${p.stop}｜停利 ${tgt}` });
+  }
+  // 當沖（只在盤前／盤中給）
+  let days = [];
+  if (!tomorrow) {
+    try { days = computeDayTradePicks().filter(d => d.plan).slice(0, 2); } catch {}
+    for (const d of days) {
+      const long = d.side !== 'short';
+      rows.push({ o: 5, t: `⚡ 當沖${long ? '做多' : '做空'} ${d.s.name}(${d.s.id})：${long ? '掛買' : '掛賣'} ${d.plan.entryLo}~${d.plan.entryHi}｜停損 ${d.plan.stop}｜停利 ${d.plan.target}｜13:00 沒到停利就平倉` });
+    }
+  }
+  rows.sort((a, b) => a.o - b.o);
+  L.push(head);
+  if (!rows.length) {
+    let why = '';
+    try {
+      const env = entryEnv();
+      const F = _entryFunnel || {};
+      const top = Object.entries(F).filter(([k]) => FUNNEL_LABELS[k] && F[k] > 0).sort((a, b) => b[1] - a[1])[0];
+      why = env.breaker?.on ? '回撤斷路器啟動中，先停手' : env.noEdge ? '目前盤勢沒有驗證過的優勢，空手' : top ? `候選主要卡在「${FUNNEL_LABELS[top[0]]}」` : '';
+    } catch {}
+    L.push(`✅ ${tomorrow ? '明天' : '今天'}不用動作${holdN ? `：持倉 ${holdN} 檔續抱` : ''}${why ? `｜${why}` : ''}`);
+  } else {
+    rows.forEach(r => L.push(r.t));
+    if (holdN) L.push(`🟢 其餘持倉 ${holdN} 檔續抱，不用動`);
+  }
+  try { const env = entryEnv(); if (env.cooldown?.on) L.push('🧊 系統冷卻中：新買進一律減半'); } catch {}
+  L.push('規則：限價掛單不追；到停利先賣一半、停損移到成本；跌破停損當天就賣');
+  return { lines: L, picks, days, rows };
+}
+
+// ── 盤中即時提醒：價格進入掛買區、持倉到停利 ─────────────────────────────────
+// 「什麼時候可以進出」最直白的答案就是在那一刻推給你。每檔每天各一次。
+function checkEntryZoneHits() {
+  if (!tgWants('sig') || !inNotifyWindow() || liveWindowTW() !== 'open') return 0;
+  let list = _lastPicks && Date.now() - _lastPicks.at < 30 * 60 * 1000 ? _lastPicks.list : null;
+  if (!list) { try { list = computeEntrySignals(); } catch { list = []; } }
+  const inH = new Set(getHoldings().map(h => h.id));
+  let n = 0;
+  for (const pk of list) {
+    const { s, p } = pk;
+    if (inH.has(s.id) || !p) continue;
+    const px = s.analysis?.price;
+    if (!(px > 0) || px < p.lo * 0.998 || px > p.hi || px <= p.stop) continue;
+    if (tgKeySent(`zone:${s.id}`)) continue;
+    const lots = lotsTxt(p);
+    tgPush(`🟢 現在可以買：${s.name}(${s.id})\n現價 ${px.toFixed(2)} 已進入掛買區 ${p.lo}~${p.hi}\n👉 限價 ${p.hi} 以下買進${lots ? ` ${lots}` : ''}\n停損 ${p.stop}（跌破就賣）｜停利 ${p.holdOn ? `續抱，跌破 ${p.trail} 出場` : `${p.t1}（到了先賣一半）`}\n⚠ 僅供參考，非投資建議`);
+    tgMarkKeys([`zone:${s.id}`]);
+    try { logSignal('entry', `${s.name}（${s.id}）進入掛買區`, `現價 ${px.toFixed(2)}｜掛買 ${p.lo}~${p.hi}｜停損 ${p.stop}`, { id: s.id, dir: 1, dedupKey: `zone-${s.id}` }); } catch {}
+    n++;
+  }
+  return n;
+}
+function checkTargetHits() {
+  if (!tgWants('sig') || !inNotifyWindow()) return 0;
+  let n = 0;
+  for (const h of getHoldings()) {
+    if (!h.t1 || h.halfTaken) continue;
+    const s = allStocks.find(x => x.id === h.id);
+    const px = s?.analysis?.price;
+    if (!(px > 0) || px < h.t1 * 0.995) continue;
+    if (tgKeySent(`tgt:${h.id}`)) continue;
+    tgPush(`🎯 到停利了：${h.name}(${h.id})\n現價 ${px.toFixed(2)} ≥ 停利 ${h.t1}\n👉 先賣一半落袋，剩下的停損移到成本 ${h.entry}（保本續抱）\n⚠ 僅供參考，非投資建議`);
+    tgMarkKeys([`tgt:${h.id}`]);
+    try { logSignal('exit', `${h.name}（${h.id}）到達停利`, `現價 ${px.toFixed(2)} ≥ ${h.t1}`, { id: h.id, dir: 1, dedupKey: `tgt-${h.id}` }); } catch {}
+    n++;
+  }
+  return n;
+}
+
 // ── 今日可交易清單（Telegram 共用）：名稱、代碼、掛買區、停損、停利、張數 ───────
 // 09:30 推播與「今日」指令共用同一份，確保使用者看到的和跟單表一致。
 function tradableListLines() {
@@ -8756,6 +8919,8 @@ function notifyPostOpen() {
   const L = [];
   L.push(`🔔 開盤後追蹤　${b.date} 09:30`);
   L.push('');
+  let ab = null;
+  try { ab = actionBlockLines(); L.push(...ab.lines); L.push(''); L.push('—— 參考資訊 ——'); } catch {}
   if (b.twii?.chg1 != null) L.push(`【大盤】加權 ${b.twii.price?.toLocaleString(undefined, { maximumFractionDigits: 0 })}（${b.twii.chg1 >= 0 ? '+' : ''}${b.twii.chg1.toFixed(2)}%）`);
   if (!b.hasIntraday) L.push('（盤中分鐘資料累積中，開盤走勢以日線最新價為準）');
   if (b.up.length) L.push(`【開盤走強】${b.up.map(m => `${m.s.name} ${m.chg >= 0 ? '+' : ''}${m.chg.toFixed(1)}%`).join('・')}`);
@@ -8779,9 +8944,7 @@ function notifyPostOpen() {
   L.push(''); L.push('【大戶掛單判定】');
   L.push(b.whale.txt);
 
-  // 今日可交易：名稱、代碼、掛買區、停損、停利、張數（與網站跟單表同一份）
-  let tl = null;
-  try { tl = tradableListLines(); L.push(''); L.push(...tl.lines); } catch {}
+  const tl = ab;   // 可交易清單已在最上方「現在要做什麼」
 
   L.push(''); L.push('【今日重點關注】');
   b.focus.forEach(f => L.push(`・${f.s.name}(${f.s.id})　${f.v.signal}　評分 ${f.v.score}`));
@@ -8861,6 +9024,7 @@ function notifyAfterClose() {
   const L = [];
   L.push(`🌇 盤後總結與明日佈局　${b.date}`);
   L.push('');
+  try { const ab = actionBlockLines({ tomorrow: true }); L.push(...ab.lines); L.push(''); L.push('—— 參考資訊 ——'); } catch {}
   if (b.twii?.chg1 != null)
     L.push(`【收盤】加權 ${b.twii.price?.toLocaleString(undefined, { maximumFractionDigits: 0 })}（${b.twii.chg1 >= 0 ? '+' : ''}${b.twii.chg1.toFixed(2)}%）｜研判分數 ${b.norm > 0 ? '+' : ''}${b.norm}`);
   if (b.instVol.length) { L.push(''); L.push('【今日籌碼與量能】'); b.instVol.forEach(x => L.push(`・${x}`)); }
@@ -11279,6 +11443,7 @@ function entryQuality(s, m, p) {
 
 // 大盤逆風濾網狀態（供 UI 誠實說明為何今天沒訊號）
 let _entryFunnel = null;   // 最近一次進場篩選的漏斗統計
+let _lastPicks = null;     // 最近一次 A 級名單（盤中「進入掛買區」即時提醒用，避免每 15 秒重算整個管線）
 const FUNNEL_LABELS = { stale: '資料過期', headwind: '大盤逆風', dir: '研判強度不足', plan: '無進場計畫', extended: '已追高',
   heat: '組合風險已滿', rr: '風報比不足', illiquid: '流動性不足', weekly: '週線逆勢', fresh: '結構未站穩', event: '事件視窗', excluded: '排除條件', range: '盤整盤位置', learned: '學習門檻', pricedIn: '利多已反映', trap: '主力誘多', quality: '品質 C 級',
   pillars: '三支柱缺二', fundbad: '基本面衰退', sectorCap: '族群上限', exposure: '族群曝險已滿', lab: '實驗室改法', noedge: '無經驗證優勢', strategy: '策略型態不符', breaker: '回撤斷路器' };
@@ -11736,7 +11901,8 @@ function computeEntrySignals(opts = {}) {
   // 硬濾網③：分級 — 只有品質 A（黃金匯流）才是「進場訊號」；
   // B 級降為觀察名單（等回檔到更好位置），不推播、不建檔追蹤。
   // 勝率不理想時的正解是提高出手標準，不是換指標。
-  return opts.includeWatch ? out : out.filter(pk => pk.q.grade === 'A');
+  _lastPicks = { at: Date.now(), list: out.filter(pk => pk.q.grade === 'A') };
+  return opts.includeWatch ? out : _lastPicks.list;
 }
 
 // 每日一次：適合進場的個股訊號推送
@@ -11788,7 +11954,8 @@ function notifyEntrySignals() {
 
   const hw = heatWarning();
   const mode = (() => { try { const b = drawdownBreaker(); const cd = systemCooldown(); const st = _entryFunnel?.strict; return b.on ? '⛔ 回撤斷路器啟動' : cd.on ? '🧊 系統冷卻中（部位減半）' : st ? '⚠ 嚴格模式（A≥80、賠率≥2）' : '出手模式正常'; } catch { return ''; } })();
-  tgPush(`🎯 台股雷達 進場訊號\n${today}｜${mode}\n\n✅ 可進場 ${picks.length} 檔（做多）：\n\n${lines}${dayLines}${hw ? `\n\n${hw}` : ''}\n\n🟦 掛買區　🟥 停損　🟩 目標｜掛限價不追市價；跌破停損就走\n⚠ 僅供參考，非投資建議`);
+  const quick = picks.slice(0, 5).map(({ s, p }) => { const px = s.analysis?.price; const lots = lotsTxt(p); return px != null && px > p.hi ? `⏳ 等回檔 ${s.name}(${s.id})：回到 ${p.hi} 以下才買${lots ? ` ${lots}` : ''}｜停損 ${p.stop}` : `🟢 可以買 ${s.name}(${s.id})：限價 ${p.hi} 以下${lots ? ` ${lots}` : ''}｜停損 ${p.stop}｜停利 ${p.holdOn ? '續抱' : p.t1}`; }).join('\n');
+  tgPush(`🎯 台股雷達 進場訊號\n${today}｜${mode}\n\n📌 現在要做什麼\n${quick}\n\n—— 每檔細節 ——\n\n${lines}${dayLines}${hw ? `\n\n${hw}` : ''}\n\n🟦 掛買區　🟥 停損　🟩 目標｜掛限價不追市價；跌破停損就走\n⚠ 僅供參考，非投資建議`);
   localStorage.setItem('tg-entry-date', twClock().date);
   tgMarkKeys([...picks.map(({ s }) => `sig:${s.id}`), ...days.map(d => `sig:${d.s.id}`)]);
 }
@@ -13280,8 +13447,8 @@ async function execTgCommand(c) {
   if (c.cmd === 'help') return TG_HELP;
   if (c.cmd === 'today') {
     if (allStocks.filter(s => s.analysis).length < 5) return '掃描尚未完成，稍後再查。';
-    const tl = tradableListLines();
-    return `📋 今日可交易　${twClock().date} ${String(twClock().hour).padStart(2, '0')}:${String(twClock().minute).padStart(2, '0')}\n\n${tl.lines.join('\n')}\n\n⚠ 規則化分析，僅供參考，非投資建議`;
+    const ab = actionBlockLines({ tomorrow: twClock().hour >= 14 });
+    return `📋 ${twClock().date} ${String(twClock().hour).padStart(2, '0')}:${String(twClock().minute).padStart(2, '0')}\n\n${ab.lines.join('\n')}\n\n⚠ 規則化分析，僅供參考，非投資建議`;
   }
   if (c.cmd === 'list') {
     const hs = getHoldings();

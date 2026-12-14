@@ -36,6 +36,7 @@
 - `ohlcvSourceOrder(interval)`（api.js）：`ohlcv-src` 設定 auto／official／yahoo。auto 下 Yahoo 熔斷或健檢列為壞 → 官方優先。`fetchStockOHLCV` 改為依順序逐條補到不過期為止（`stepYahoo／stepOfficial／stepFinMind／stepStooq`），`ohlcvSrcUsed[id]` 記錄實際供應來源。`fetchStooqHistory(stockId)` 解析 Stooq CSV（經代理，白名單已含 stooq）。
 
 ## 5c. 掃描母體、資料更新度與候選股新聞
+- **掃描速度與不掉股**：`runScan` 依 `scanPriorityIds()`（正在看／持倉／追蹤中訊號）→ 內建清單 → 法人追蹤 → 成交熱門排序；官方日線月數分級（核心 14、法人追蹤 9、成交熱門 7，`fetchStockOHLCV(..., { months })`）；成交熱門超過 `SCAN_LEADER_BUDGET_MS`（4 分鐘）或官方節流暫停中就略過、且不重試；抓不到的股票沿用上一輪資料（`_carried`，過期照樣被 stale 門檻擋下），成交熱門抓不到又無舊資料則這輪不列。`scan-stats` 記錄耗時／失敗／略過／沿用，`adaptiveLeadersN()` 依此調整下一輪成交熱門檔數（初始 30、慢或失敗多 −20、順 +10、上限 50）。
 - `universeMode()`：auto（桌機 wide、低效能 base）／wide／base。wide 時 `runScan` 以官方當日行情取全市場成交金額前 50 檔普通股（`turnoverLeaders`，排除 00 開頭 ETF 與非四碼代號、已在清單者；產業別取自公司基本資料，沒有就標「成交熱門」）加入掃描；法人自動追蹤上限 10 → 30。`_universeInfo` 記錄母體組成。
 - `dataFreshness()`／`dataFreshnessHTML()`：日 K（今日 K 覆蓋率）、即時報價時間、法人資料日、月營收年月、季報季別、集保週報日、新聞抓取時間（大盤與候選股）、來源健檢日；`forceRefreshAll()` 清快取與熔斷後重掃。顯示於儀表板資料來源卡最上方。法人買賣超明寫為盤後資料，盤中籌碼以 order flow 估算代理。
 - `refreshCandidateNews()`：掃描後與盤中每 10 分鐘，對持倉／推薦（含觀察）／當沖候選／正在看的股票（≤15 檔）另抓個股新聞，合併進 `_newsSignals.stocks`（分數夾 ±3、標題去重），並使研判快取失效。
@@ -85,8 +86,11 @@
 - 設定頁：資金、可接受最大虧損、優勢閘門、Telegram、FinMind token、OpenAPI 資料目錄、匯出匯入。
 
 ## 12. Telegram
+- **直白動作區**：`actionBlockLines({ tomorrow })` 放在盤前、09:30、盤後、進場訊號每則最上方，以及「今日」指令回覆：🔴 賣出 → 🟡 到停利賣一半（剩餘停損移成本）→ 👀 留意（跌破 X 就賣）→ 🟢 可以買（現價在掛買區內，限價 X 以下買 N 張）／⏳ 等回檔（回到 X 以下才買）→ ⚡ 當沖；沒有動作時寫「今天不用動作」與主要卡在哪道門檻。其餘大盤與籌碼資訊放在「—— 參考資訊 ——」之下。
+- **盤中即時提醒**（隨即時報價 tick，每檔每日一次）：`checkEntryZoneHits()` A 級標的現價進入掛買區 → 「🟢 現在可以買」；`checkTargetHits()` 持倉到停利 → 「🎯 到停利了，先賣一半、停損移到成本」。A 級名單取自 `_lastPicks`（30 分鐘內有效），不在每個 tick 重算整個管線。
 - **09:30 今日可交易清單**：`tradableListLines()` 彙整 A 級波段（名稱、代碼、等級分數、現價、掛買區、停損含 %、停利或續抱移動停利、依資金算出的張數、兩句依據；現價高於區間上緣 2% 標「不追」）與當沖候選（掛單區、停損、停利含稅後），併入 `notifyPostOpen` 的 09:30 推播；已持有者不列；無 A 級時說明卡在哪道門檻。Telegram 指令「今日／訊號／今日訊號」可隨時重發同一份。
 - 三報：08:30 盤前（昨收、夜盤、新聞、數據、事件、開盤研判）、09:30 開盤後、16:30 盤後總結；進場訊號（結構化三價位）、持倉檢查、當沖觸發與平倉提醒、停損逼近；全部日曆日去重。
 
 ## 13. 測試框架（Node，無相依）
+**已收進倉庫**：`bash tests/run_all.sh` 會先 `node --check` 三支 JS，再逐一跑 `tests/*.test.js`（`tests/run_ob.cjs` 為框架；package.json 是 ES module，所以框架用 .cjs）。新增測試就在 `tests/` 放一個 `xxx.test.js`。`.vercelignore` 排除 tests/ 與 docs/，不會部署出去。
 建立 `run_ob.js`：以 Proxy 模擬 `localStorage`（`Object.keys` 需回傳已存鍵）、`document.getElementById` 回傳空元素、`fetch` 拒絕、`setInterval` 無作用；讀取三支 JS 與測試檔串成一個字串 `eval`，提供 `T(name, cond)`／`done(label)`／`synthBars()`／`mkStock()`。測試以 `inner_*.js` 分主題（冒煙、進場門檻、歷史抓取、訊號卡、持倉卡、準確度、實驗室、策略庫、風控、調參）。
