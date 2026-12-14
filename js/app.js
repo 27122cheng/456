@@ -503,6 +503,7 @@ async function runScan() {
 
   // 掃描後的收尾工作各自獨立，任一失敗都不影響其他項目
   const after = (label, fn) => { try { fn(); } catch (e) { console.warn(`${label} 失敗:`, e); } };
+  bumpDataVer();   // 新一輪掃描結果：推薦管線快取失效
   after('市場多空總覽', renderMarketOutlook);   // 需等 breadth（多空家數）算完
   // 回填今日法人歷史的收盤價（掃描開始時 analysis 尚未就緒，當時存的是 null）
   after('法人價格回填', () => {
@@ -1588,7 +1589,7 @@ async function loadInstitutionalOverview() {
   // 逐日累積個股法人真實歷史（個股頁 5 日籌碼趨勢用真實數據取代模擬）
   try {
     const hist = JSON.parse(localStorage.getItem('inst-hist') || '{}');
-    const dataDate = localStorage.getItem('t86-last-date') || new Date().toISOString().slice(0, 10);
+    const dataDate = localStorage.getItem('t86-last-date') || twClock().date;
     allStocks.forEach(s => {
       const m = instMap[s.id];
       if (!m) return;
@@ -1695,6 +1696,7 @@ function recomputeAnalysis(s) {
     if (!next || next.price == null) return false;
     s.analysis = next;
     s.reversal = detectReversal(s.ohlcv, next);
+    bumpDataVer();
     if (!next.prevClose && prev?.prevClose) next.prevClose = prev.prevClose;
     s._anaPrice = next.price;                   // 記錄重算當下的價格，供漲跌幅門檻判斷
     const prevStance = s._verdict?.stance, prevDir = s._verdict?.dir;
@@ -2496,7 +2498,9 @@ function famDailyTrack() {
     for (const [id, r] of Object.entries(d.rows)) {
       total++;
       if (r.done) { done++; continue; }
-      const s = allStocks.find(x => x.id === id); const bars = s?.ohlcv; if (!bars) continue;
+      const s = allStocks.find(x => x.id === id); const bars = s?.ohlcv;
+      // 這檔已不在掃描清單（例如成交熱門換人）且已過 8 個交易日 → 放棄這筆，不讓紀錄永遠掛著占空間
+      if (!bars) { if (tradingDaysBetween(d.date, today) > 8) { r.done = true; done++; } continue; }
       const i0 = bars.findIndex(b => b.time > d.date);
       if (i0 < 0 || i0 + 4 >= bars.length) continue;
       const win = bars.slice(i0, i0 + 5);
@@ -6052,6 +6056,37 @@ function importSettings(event) {
 // 每一類資料列出全部來源（前三順位一律免費），逐一實測「現在有沒有資料」，
 // 結果存 src-audit：日 K 來源順序據此自動切換，儀表板顯示每類目前由哪個來源供應。
 // 不捏造：探測不到就寫「無資料」與原因，不用舊快取假裝正常。
+// ── 儲存空間保護 ─────────────────────────────────────────────────────────
+// 快取寫入已會在滿時自動淘汰；但紙上交易、預測紀錄、持倉、學習狀態的寫入只有 try/catch，
+// 空間滿了就「靜靜地不存」—— 學習從此停擺而沒人知道。這裡在瀏覽器層加一道保險：
+// 非快取鍵寫入失敗 → 淘汰快取釋放空間後重試一次；仍失敗才記成系統事件。
+(function guardStorage() {
+  try {
+    if (typeof Storage === 'undefined' || !Storage.prototype || Storage.prototype.__guarded) return;
+    const orig = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      try { return orig.call(this, k, v); }
+      catch (e) {
+        if (this !== window.localStorage || String(k).startsWith('cache:')) throw e;
+        try { cacheIdxRebuild(); cacheEvict(String(v).length * 2 + 400 * 1024); return orig.call(this, k, v); }
+        catch (e2) { try { logSysError(`儲存空間已滿，「${k}」寫入失敗（請到設定頁匯出備份後清除快取）`); } catch {} throw e2; }
+      }
+    };
+    Storage.prototype.__guarded = true;
+  } catch {}
+})();
+function storageUsage() {
+  let total = 0, cache = 0;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i); if (!k) continue;
+      const n = (k.length + (localStorage.getItem(k) || '').length) * 2;   // UTF-16
+      total += n; if (k.startsWith('cache:')) cache += n;
+    }
+  } catch {}
+  return { totalMB: +(total / 1048576).toFixed(2), cacheMB: +(cache / 1048576).toFixed(2), dataMB: +((total - cache) / 1048576).toFixed(2) };
+}
+
 // ── 資料新鮮度：每類資料「現在是幾號／幾點的資料」一眼可見 ─────────────────
 function modeOf(arr) { const c = {}; let best = null; for (const v of arr) { if (!v) continue; c[v] = (c[v] || 0) + 1; if (!best || c[v] > c[best]) best = v; } return best; }
 function dataFreshness() {
@@ -6069,6 +6104,7 @@ function dataFreshness() {
   const td = modeOf(ready.map(s => s._tdcc?.d)); out.push({ k: 'tdcc', name: '集保大戶', val: td ? `週報 ${td}` : '無資料', ok: !!td, note: '每週更新' });
   const newsAt = _memoAt['news:台股 股市']; const candAt = _candNewsAt;
   out.push({ k: 'news', name: '新聞', val: newsAt ? `大盤 ${new Date(newsAt).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false })}${candAt ? `・候選股 ${new Date(candAt).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false })}（${_candNewsN} 檔）` : ''}` : '尚未抓取', ok: !!newsAt, note: '盤中每 10 分鐘；候選股／持倉另抓個股新聞' });
+  try { const u = storageUsage(); out.push({ k: 'storage', name: '儲存空間', val: `${u.totalMB} MB（學習與設定 ${u.dataMB}、快取 ${u.cacheMB}）`, ok: u.totalMB < 8, note: '瀏覽器上限約 5~10 MB；滿了會先自動清快取，學習資料優先保留' }); } catch {}
   const a = getSourceAudit(); out.push({ k: 'audit', name: '來源健檢', val: a ? `${a.date}・${a.okCount}/${a.total} 正常` : '尚未健檢', ok: a ? !(a.bad?.length) : null, note: '每日一次' });
   return out;
 }
@@ -6120,7 +6156,7 @@ async function refreshCandidateNews(ids = null) {
         o.score = Math.max(-3, Math.min(3, o.score + d)); o.items.push(h); added++;
       }
       s._news = items; s._newsAt = Date.now();
-      if (added) { delete s._verdict; n++; }
+      if (added) { delete s._verdict; n++; bumpDataVer(); }
     }
     _candNewsAt = Date.now(); _candNewsN = list.length;
     return n;
@@ -6926,7 +6962,7 @@ function recordAiSignals() {
   const picks = computeEntrySignals();
   if (!picks.length) return;
   const list = getAiSignals();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = twClock().date;   // 台北交易日（UTC 日期在台北 00:00~08:00 會是前一天）
   let added = 0;
   for (const { s, m, p, q, pillars } of picks) {
     // 同檔已有追蹤中訊號、或今天已建檔 → 不重複
@@ -7731,7 +7767,7 @@ async function runBacktest() {
   const baseRes = summarizeBacktest(base);
   try {
     localStorage.setItem('backtest-result', JSON.stringify({
-      at: new Date().toISOString().slice(0, 10), universe: ready.length, hasRegime: !!regimeFn,
+      at: twClock().date, universe: ready.length, hasRegime: !!regimeFn,
       ...res,
       cats: { long: sum4(long), swing: sum4(swing), day: sum4(day) },
       lessons,
@@ -9229,8 +9265,8 @@ function getAutoStocks() {
   try { return JSON.parse(localStorage.getItem('auto-stocks') || '[]'); } catch { return []; }
 }
 function updateAutoStocks(cands) {
-  const today = new Date().toISOString().slice(0, 10);
-  const cutoff = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
+  const today = twClock().date;
+  const cutoff = new Date(new Date(today + 'T00:00:00Z').getTime() - 7 * 86400000).toISOString().slice(0, 10);
   let autos = getAutoStocks().filter(a => (a.lastHit || '') >= cutoff);
   for (const c of cands) {
     const ex = autos.find(a => a.id === c.id);
@@ -9312,7 +9348,7 @@ function notifyDataDate() {
   const t86 = localStorage.getItem('t86-last-date');
   if (t86) return t86;
   const s = allStocks.find(x => x.ohlcv?.length);
-  return s ? s.ohlcv[s.ohlcv.length - 1].time.slice(0, 10) : new Date().toISOString().slice(0, 10);
+  return s ? s.ohlcv[s.ohlcv.length - 1].time.slice(0, 10) : twClock().date;
 }
 
 // ── 交易紀錄（結案後的檢討資料庫）───────────────────────────────────────────
@@ -9355,7 +9391,7 @@ function rateTrade(h, exit, retPct, reason, s) {
     notes.push(`進場價 ${h.entry} 高於建議區上緣 ${h.planHi} — 追價使停損距離變大。改進：只在建議區間內掛單，錯過就放掉`);
   }
   if (h.kind === 'day') {
-    const heldDays = Math.round((new Date(new Date().toISOString().slice(0, 10)) - new Date(h.addedAt)) / 86400000);
+    const heldDays = Math.round((new Date(twClock().date) - new Date(h.addedAt)) / 86400000);
     if (heldDays > 5) {
       stars -= 1;
       notes.push(`當沖單持有 ${heldDays} 天 — 當沖失敗轉存股是常見虧損放大來源。改進：當沖單收盤前未達預期就出場，不轉長線`);
@@ -9676,7 +9712,7 @@ function addHolding(stockId, kind = 'long') {
     src: 'ai', kind: kind === 'day' ? 'day' : 'long', mode: p?.ok ? (p.mode || 'breakout') : 'breakout',
     thesis: thesisSnapshot(s, m),
     planLo: p?.ok ? p.lo : null, planHi: p?.ok ? p.hi : null,
-    addedAt: new Date().toISOString().slice(0, 10),
+    addedAt: twClock().date,
     // 進場情境快照 — 結案後檢討「當時憑什麼進場」的依據
     ctx: {
       score: s.analysis.score, rsi: s.analysis.rsi != null ? +s.analysis.rsi.toFixed(1) : null,
@@ -10541,6 +10577,13 @@ function dayTradePlan(s, side, atrPct, sp = null) {
 let _dayCandIds = [];   // 當沖候選（供即時輪詢累積 5 分 K，日內決策才有資料）
 
 function computeDayTradePicks() {
+  const sig = pipelineSig() + '|' + (localStorage.getItem('dt-trades') || '').length;
+  if (_dpMemo && _dpMemo.sig === sig && Date.now() - _dpMemo.at < 15000) { _dayCandIds = _dpMemo.ids; return _dpMemo.out; }
+  const out = computeDayTradePicksRaw();
+  _dpMemo = { sig, at: Date.now(), out, ids: _dayCandIds };
+  return out;
+}
+function computeDayTradePicksRaw() {
   const ready = allStocks.filter(s => s.analysis && s.ohlcv?.length >= 21);
   const mktNorm = Math.round(outlookData.norm ?? 0);
   const mktConf = outlookData.regime?.confidence ?? 0;
@@ -11192,7 +11235,7 @@ function notifyHoldingExits() {
   if (!tgWants('sig')) return;
   const holdings = getHoldings();
   if (!holdings.length) return;
-  const today = new Date().toISOString().slice(0, 10);
+  const today = twClock().date;
   // 去重鍵用日曆日：資料日翻面（快取的法人日期更新）會讓資料日鍵重發
   if (localStorage.getItem('tg-holdings-date') === twClock().date) return;
 
@@ -11854,7 +11897,31 @@ function entryGateReport(s) {
   return { ...r, env, secNow: Math.max(0, secNow), secCap: 2 };
 }
 
+// ── 推薦管線快取 ─────────────────────────────────────────────────────────
+// 量測（180 檔）：一次掃描後的畫面更新會把進場管線與當沖管線各重算 7 次，主執行緒卡 3~4 秒；
+// 主機電腦更慢，就是「頁面卡住／分頁被瀏覽器砍掉」的來源之一。
+// 改為：資料指紋（股數、價格、持倉、訊號、盤勢、設定）沒變就回傳同一份結果；最多沿用 30 秒。
+let _dataVer = 0;
+function bumpDataVer() { _dataVer++; }
+function pipelineSig() {
+  let px = 0, n = 0;
+  for (const s of allStocks) { if (s.analysis) { n++; px += (s.analysis.price || 0) * ((n % 7) + 1); } }
+  const ls = k => { try { const v = localStorage.getItem(k); return v ? v.length : 0; } catch { return 0; } };
+  return [n, px.toFixed(3), _dataVer, ls('my-holdings'), ls('ai-signals'), ls('learn-state'), ls('swing-lab-result'), ls('dt-strategy-rank'), ls('dt-strategy-tuned'),
+          Math.round(outlookData.norm ?? 0), outlookData.regime?.kind || '', twClock().date,
+          localStorage.getItem('signal-volume') || '', localStorage.getItem('edge-gate') || '', localStorage.getItem('capital') || '', localStorage.getItem('max-accept-loss') || ''].join('|');
+}
+let _ceMemo = null, _dpMemo = null;
+function invalidatePipelines() { _ceMemo = null; _dpMemo = null; }
 function computeEntrySignals(opts = {}) {
+  const sig = pipelineSig();
+  if (!_ceMemo || _ceMemo.sig !== sig || Date.now() - _ceMemo.at > 30000) {
+    const all = computeEntrySignalsRaw({ includeWatch: true });
+    _ceMemo = { sig, at: Date.now(), all, funnel: _entryFunnel, last: _lastPicks };
+  } else { _entryFunnel = _ceMemo.funnel; if (_ceMemo.last) _lastPicks = _ceMemo.last; }
+  return opts.includeWatch ? _ceMemo.all : _ceMemo.all.filter(pk => pk.q.grade === 'A');
+}
+function computeEntrySignalsRaw(opts = {}) {
   const ready = allStocks.filter(s => s.analysis);
   if (ready.length < 5) return [];
   // 漏斗診斷：每道門檻各殺掉幾檔 —— 讓「一週只出一檔」有地方查是嚴格還是壞了
@@ -11908,7 +11975,7 @@ function computeEntrySignals(opts = {}) {
 // 每日一次：適合進場的個股訊號推送
 function notifyEntrySignals() {
   if (!tgWants('sig')) return;
-  const today = new Date().toISOString().slice(0, 10);
+  const today = twClock().date;
   // 去重鍵用日曆日，理由同 notifyHoldingExits
   if (localStorage.getItem('tg-entry-date') === twClock().date) return;
   // 內容去重：盤前簡報等已列過的股票不再重推；濾完沒剩就整則不發
@@ -12738,7 +12805,9 @@ function recordPredictions() {
   const ready = allStocks.filter(s => s.analysis);
   if (ready.length < 5) return;                 // 資料不足不記錄，避免污染統計
   const twii = twiiLevel();
-  const today = new Date().toISOString().slice(0, 10);
+  // 台北日期：先前用 UTC，台北 00:00~08:00 記錄的預測會掛在前一天，
+  // 結算時拿同一個收盤價比對 → 漲跌 0、命中率統計被污染
+  const today = twClock().date;
   const log = getPredLog();
   if (log.some(p => p.date === today)) return;  // 每日只記一次
 
