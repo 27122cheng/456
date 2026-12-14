@@ -91,6 +91,12 @@
 - **09:30 今日可交易清單**：`tradableListLines()` 彙整 A 級波段（名稱、代碼、等級分數、現價、掛買區、停損含 %、停利或續抱移動停利、依資金算出的張數、兩句依據；現價高於區間上緣 2% 標「不追」）與當沖候選（掛單區、停損、停利含稅後），併入 `notifyPostOpen` 的 09:30 推播；已持有者不列；無 A 級時說明卡在哪道門檻。Telegram 指令「今日／訊號／今日訊號」可隨時重發同一份。
 - 三報：08:30 盤前（昨收、夜盤、新聞、數據、事件、開盤研判）、09:30 開盤後、16:30 盤後總結；進場訊號（結構化三價位）、持倉檢查、當沖觸發與平倉提醒、停損逼近；全部日曆日去重。
 
+## 12b. 效能與資料完整性
+- **推薦管線快取**：`computeEntrySignals()`／`computeDayTradePicks()` 是快取外殼，實際計算在 `computeEntrySignalsRaw()`／`computeDayTradePicksRaw()`。指紋 `pipelineSig()`（有分析的股數、價格加權和、`_dataVer`、持倉／紙上訊號／學習狀態／實驗室結果字串長度、盤勢、日期、訊號量／優勢閘門／資金設定）不變就回傳同一份結果，最多沿用 30 秒（當沖 15 秒，另含 dt-trades）。`recomputeAnalysis`、掃描收尾、候選股新聞合併會 `bumpDataVer()`；需要強制重算時呼叫 `invalidatePipelines()`。量測 180 檔：掃描後一輪畫面更新由約 3.6 秒降到 10 毫秒以內。
+- **台北日期**：紙上訊號建檔、持倉 addedAt、預測紀錄、法人追蹤到期、實驗室結果日期一律 `twClock().date`（UTC 在台北 00:00~08:00 是前一天，曾讓深夜記錄的大盤預測拿同一收盤價結算、污染命中率）。
+- **儲存空間保護**：`guardStorage()` 包住 `Storage.prototype.setItem`，非快取鍵寫入失敗時先淘汰快取再重試，仍失敗記系統事件；資料更新度列顯示 `storageUsage()`（總量／學習與設定／快取）。
+- **證據家族日評清理**：已離開掃描清單且超過 8 個交易日的列直接結案，不再永遠掛著占空間。
+
 ## 13. 測試框架（Node，無相依）
 **已收進倉庫**：`bash tests/run_all.sh` 會先 `node --check` 三支 JS，再逐一跑 `tests/*.test.js`（`tests/run_ob.cjs` 為框架；package.json 是 ES module，所以框架用 .cjs）。新增測試就在 `tests/` 放一個 `xxx.test.js`。`.vercelignore` 排除 tests/ 與 docs/，不會部署出去。
 建立 `run_ob.js`：以 Proxy 模擬 `localStorage`（`Object.keys` 需回傳已存鍵）、`document.getElementById` 回傳空元素、`fetch` 拒絕、`setInterval` 無作用；讀取三支 JS 與測試檔串成一個字串 `eval`，提供 `T(name, cond)`／`done(label)`／`synthBars()`／`mkStock()`。測試以 `inner_*.js` 分主題（冒煙、進場門檻、歷史抓取、訊號卡、持倉卡、準確度、實驗室、策略庫、風控、調參）。
