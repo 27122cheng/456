@@ -851,7 +851,8 @@ async function fetchStockOHLCV(stockId, interval = '1d', range = '6mo', opts = {
         ? [['tpex', fetchTPExHistory], ['twse', fetchTWSEHistory]]
         : [['twse', fetchTWSEHistory], ['tpex', fetchTPExHistory]];
       for (const [name, fn] of trySrc) {
-        const off = await fn(stockId).catch(() => []);
+        // 月數依需求：掃描用 6 個月日 K 的股票只抓 7 個月，不再一律 14 個月（請求數減半、快取不再爆）
+        const off = await fn(stockId, opts.months || 14).catch(() => []);
         diag[name] = off.length ? (barsStale(off) ? 'stale' : 'ok') : 'empty';
         if (off.length) {
           localStorage.setItem(`mkt:${stockId}`, name);
