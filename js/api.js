@@ -980,27 +980,41 @@ let _companyPromise = null;
 async function fetchCompanyInfo() {
   if (_companyPromise) return _companyPromise;   // 公司基本資料極少變動，session 內沿用
   _companyPromise = (async () => {
-    const key = 'cache:company';
+    // v2：加入實收資本額與面額 → 流通股數（張），供「法人買超佔股本 %」使用；舊快取沒有這兩欄
+    const key = 'cache:company2';
     const cached = cacheGet(key, 7 * 24 * 60 * 60 * 1000);
     if (cached) return cached;
-    const rows = await officialJSON('https://openapi.twse.com.tw/v1/opendata/t187ap03_L', 'twse-company', 12000)
-      .catch(() => null);
+    const [rows, otc] = await Promise.all([
+      officialJSON('https://openapi.twse.com.tw/v1/opendata/t187ap03_L', 'twse-company', 12000).catch(() => null),
+      officialJSON('https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O', 'tpex-company', 12000).catch(() => null),
+    ]);
     if (!Array.isArray(rows) || !rows.length) return cacheGetStale(key, 30 * 24 * 60 * 60 * 1000);
-    const sample = rows[0];
-    const findKey = re => Object.keys(sample).find(k => re.test(k)) || null;
-    const kId = findKey(/公司代號|證券代號|Code/i);
-    const kAbbr = findKey(/公司簡稱|證券簡稱|Abbrev/i);
-    const kName = findKey(/公司名稱|Name/i);
-    const kInd = findKey(/產業別|Industry/i);
-    if (!kId) return cacheGetStale(key, 30 * 24 * 60 * 60 * 1000);
+    const num = v => { const f = parseFloat(String(v ?? '').replace(/[^\d.\-]/g, '')); return isFinite(f) ? f : null; };
     const map = {};
-    for (const r of rows) {
-      const id = String(r[kId] ?? '').trim();
-      if (!isRealStockId(id)) continue;
-      const raw = String(r[kInd] ?? '').trim();
-      const sector = /^\d+$/.test(raw) ? (TWSE_INDUSTRY[raw.padStart(2, '0')] || `產業別${raw}`) : (raw || null);
-      map[id] = { name: String(r[kAbbr] ?? r[kName] ?? '').trim() || null, sector };
-    }
+    const parse = (list, withSector) => {
+      if (!Array.isArray(list) || !list.length) return;
+      const sample = list[0];
+      const findKey = re => Object.keys(sample).find(k => re.test(k)) || null;
+      const kId = findKey(/公司代號|證券代號|SecuritiesCompanyCode|Code/i);
+      const kAbbr = findKey(/公司簡稱|證券簡稱|Abbrev/i);
+      const kName = findKey(/公司名稱|CompanyName|Name/i);
+      const kInd = findKey(/產業別|Industry/i);
+      const kCap = findKey(/實收資本額|PaidIn.*Capital|Capital/i);
+      const kPar = findKey(/每股面額|ParValue/i);
+      if (!kId) return;
+      for (const r of list) {
+        const id = String(r[kId] ?? '').trim();
+        if (!isRealStockId(id)) continue;
+        const raw = kInd ? String(r[kInd] ?? '').trim() : '';
+        const sector = !withSector ? (map[id]?.sector ?? null) : /^\d+$/.test(raw) ? (TWSE_INDUSTRY[raw.padStart(2, '0')] || `產業別${raw}`) : (raw || null);
+        const capital = kCap ? num(r[kCap]) : null;
+        const par = (kPar ? num(r[kPar]) : null) || 10;          // 面額缺欄時以 10 元計（絕大多數公司）
+        const lots = capital > 0 && par > 0 ? Math.round(capital / par / 1000) : null;   // 流通股數（張）
+        map[id] = { ...(map[id] || {}), name: String(r[kAbbr] ?? r[kName] ?? '').trim() || map[id]?.name || null, sector: sector ?? map[id]?.sector ?? null, ...(lots ? { lots } : {}) };
+      }
+    };
+    parse(rows, true);
+    parse(otc, false);
     if (!Object.keys(map).length) return cacheGetStale(key, 30 * 24 * 60 * 60 * 1000);
     cacheSet(key, map);
     return map;
@@ -1504,8 +1518,8 @@ let _t86Fields = null;
 
 // 用 TWSE 回應的欄位名稱定位（寫死索引極易出錯：欄位 7 是「外資自營商」不是投信、
 // 欄位 11 是自營商不是三大法人合計）。找不到 fields 時退回官方文件的正確索引。
-function t86ColIdx() {
-  const f = _t86Fields;
+function t86ColIdx(fields = _t86Fields) {
+  const f = fields;
   const find = (...keys) => {
     if (!Array.isArray(f)) return -1;
     for (const k of keys) {
@@ -1610,6 +1624,31 @@ async function fetchT86All() {
   })();
   try { const r = await _t86Promise; if (r) memoStamp('t86'); return r; }
   finally { _t86Promise = null; }   // 僅作 in-flight 去重，完成即釋放
+}
+
+// 指定日期的三大法人全表（補齊網站沒開的日子用）：
+// 回傳 null＝連線失敗（之後再試）；rows 為空＝該日休市或無資料
+async function fetchT86ByDate(ymd) {
+  const data = await throttledProxyFetch(`https://www.twse.com.tw/rwd/zh/fund/T86?date=${ymd}&selectType=ALLBUT0999&response=json`, 8000).catch(() => null);
+  if (!data) return null;
+  if (!Array.isArray(data.data) || !data.data.length) return { rows: [], fields: null, stat: data.stat || null };
+  return { rows: data.data, fields: data.fields || null, stat: data.stat || 'OK' };
+}
+
+// 指定日期的全上市本益比（BWIBBU_d）：一個請求涵蓋所有上市股，用來一次補齊本益比歷史
+async function fetchPEByDate(ymd) {
+  const data = await throttledProxyFetch(`https://www.twse.com.tw/rwd/zh/afterTrading/BWIBBU_d?date=${ymd}&selectType=ALL&response=json`, 8000).catch(() => null);
+  if (!data) return null;
+  const f = Array.isArray(data.fields) ? data.fields.map(x => String(x).replace(/\s/g, '')) : [];
+  const iId = f.findIndex(x => x.includes('證券代號')), iPe = f.findIndex(x => x.includes('本益比'));
+  if (!Array.isArray(data.data) || !data.data.length || iId < 0 || iPe < 0) return {};   // 休市或格式不符
+  const out = {};
+  for (const r of data.data) {
+    const id = String(r[iId] ?? '').trim();
+    const pe = parseFloat(String(r[iPe] ?? '').replace(/,/g, ''));
+    if (/^\d{4}$/.test(id) && pe > 0 && pe <= 200) out[id] = +pe.toFixed(1);
+  }
+  return out;
 }
 
 // 單檔法人：直接查快取的全表，不再重複下載整份 T86
@@ -1885,8 +1924,13 @@ async function fetchFullFinancials(stockId) {
   if (!fin && !bs) return null;
 
   const out = { ...(fin || {}), ...(bs ? { assets: bs.assets, liab: bs.liab, equity: bs.equity, bps: bs.bps, debtRatio: bs.debtRatio } : {}) };
-  // 單季 ROE 年化（×4）—— 反映當前獲利效率
-  if (out.netInc != null && out.equity > 0) out.roe = out.netInc / out.equity * 100 * 4;
+  // ROE 年化：官方季報若為「今年累計」數字，第 Q 季要 ×4/Q；單季數字才 ×4（口徑由全市場比對推定，見 detectFinBasis）
+  if (out.netInc != null && out.equity > 0) {
+    let basis = null; try { basis = JSON.parse(localStorage.getItem('fin-basis') || 'null'); } catch {}
+    const Q = +out.quarter || 4;
+    const factor = basis?.cumulative === false ? 4 : 4 / Q;
+    out.roe = out.netInc / out.equity * 100 * factor;
+  }
 
   // 逐季累積歷史，供 QoQ / YoY 比較（官方端點只給最新一季）
   const period = out.year && out.quarter ? `${out.year}Q${out.quarter}` : null;

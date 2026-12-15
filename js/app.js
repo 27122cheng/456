@@ -297,15 +297,10 @@ async function runScan() {
     } catch {}
     renderFocusStocks();
   }).catch(() => {});
-  fetchFinancialsAll().then(m => {
-    if (!m) return;
-    allStocks.forEach(s => { if (m[s.id]) s._fin = m[s.id]; });
-    renderFocusStocks();
-  }).catch(() => {});
-  fetchBalanceSheetAll().then(m => {   // 財務體質（ROE／負債比）供研判使用
-    if (!m) return;
-    allStocks.forEach(s => { if (m[s.id] && s._fin) Object.assign(s._fin, m[s.id]); });
-  }).catch(() => {});
+  // 財報＋資產負債＋月營收一起到齊後再合併：先前兩份各自掛上去，ROE 從沒在掃描流程算過
+  loadFundamentalsAll().catch(e => console.warn('財報合併失敗', e));
+  // 公司股本：法人買賣超換算成「佔股本 %」，大小股票才能一把尺比較
+  fetchCompanyInfo().then(m => { if (m) allStocks.forEach(s => { if (m[s.id]?.lots) s._capLots = m[s.id].lots; }); }).catch(() => {});
   fetchTWFundAll().then(m => {
     if (!m) return;
     allStocks.forEach(s => { if (m[s.id]) s._fd = m[s.id]; });
@@ -314,13 +309,16 @@ async function runScan() {
     // 相對自身歷史的位階才有。無外部歷史 API，只能自己一天天累積。
     try {
       const h = JSON.parse(localStorage.getItem('pe-hist') || '{}');
-      const d = twClock().date;
+      const d = twClock().date, dn = peDnum(d);
+      // 只留目前掃描與持倉的股票（成交熱門會換人，舊的不該一直占空間）
+      const keep = new Set([...allStocks.map(s => s.id), ...getHoldings().map(x => x.id)]);
+      for (const id of Object.keys(h)) if (!keep.has(id)) delete h[id];
       for (const s of allStocks) {
         const pe = m[s.id]?.pe;
         if (!(pe > 0) || pe > 200) continue;              // 異常值不入庫
-        const arr = h[s.id] = h[s.id] || [];
-        if (!arr.some(x => x.d === d)) arr.push({ d, pe: +pe.toFixed(1) });
-        h[s.id] = arr.slice(-500);                        // 約兩年交易日
+        const arr = (h[s.id] || []).map(x => Array.isArray(x) ? x : [peDnum(x.d), x.pe]);   // 舊格式 {d,pe} → [日期數字, pe]
+        if (!arr.some(x => x[0] === dn)) arr.push([dn, +pe.toFixed(1)]);
+        h[s.id] = arr.slice(-160);                        // 約 8 個月交易日（儲存空間有限）
       }
       localStorage.setItem('pe-hist', JSON.stringify(h));
       allStocks.forEach(s => { s._pePct = peValuation(s.id, s._fd?.pe); });
@@ -530,6 +528,9 @@ async function runScan() {
   after('我的持倉', () => { updateTrailingStops(); renderHoldings(); });
   after('實倉跟單表', renderOrderSheet);
   after('證據家族日評', famDailyTrack);
+  after('法人缺漏日補齊', () => { setTimeout(() => { backfillInstHist().then(n => { if (n) { try { renderEntrySignals(); } catch {} } }).catch(() => {}); }, 3000); });
+  after('本益比歷史補齊', () => { setTimeout(() => { backfillPeHist().catch(() => {}); }, 6000); });
+  after('財報去年同期補齊', () => { setTimeout(() => { const ids = [...new Set([...getHoldings().map(h => h.id), ...(computeEntrySignals({ includeWatch: true }) || []).slice(0, 12).map(pk => pk.s.id)])]; backfillFinHistFinMind(ids).catch(() => {}); }, 9000); });
   after('套用新版', reloadIfUpdated);
   after('資料來源健檢', () => { renderSourceAudit(); setTimeout(() => { sourceAuditMaybe().catch(() => {}); }, 8000); });
   after('候選股新聞', () => { setTimeout(() => { refreshCandidateNews().then(n => { if (n) { try { renderEntrySignals(); renderSourceAudit(); } catch {} } }).catch(() => {}); }, 2000); });
@@ -887,6 +888,13 @@ function marketRegime() {
     const pct = bullN / ready.length;
     let sc = pct > 0.5 ? 1 : pct > 0.35 ? 0.5 : (bearN / ready.length) > 0.5 ? -1 : (bearN / ready.length) > 0.35 ? -0.5 : 0;
     let txt = `多 ${bullN} / 空 ${bearN} / 共 ${ready.length}`;
+    // 全市場漲跌家數（約 1,800 檔）：掃描池偏大型股，真正的盤面寬度看全市場
+    const mb = (() => { try { return marketBreadthAll(); } catch { return null; } })();
+    if (mb) {
+      txt += `｜全市場 漲 ${mb.up}／跌 ${mb.down}（漲停 ${mb.lu}／跌停 ${mb.ld}）`;
+      if (mb.ratio >= 0.65) sc += 0.3; else if (mb.ratio <= 0.35) sc -= 0.3;
+      if (mb.ld >= 30 && mb.ld > mb.lu * 2) { sc -= 0.2; txt += '｜跌停家數偏多'; }
+    }
     // 寬度動能：與上一交易日的多方家數比較（來自預測日誌的歷史快照）
     const prev = getPredLog().filter(p => p.breadth != null).slice(-1)[0];
     if (prev && prev.date !== twClock().date) {
@@ -1600,9 +1608,11 @@ async function loadInstitutionalOverview() {
         const rec = arr.find(r => r.d === dataDate);
         if (rec && rec.p == null && s.analysis?.price) rec.p = s.analysis.price;
       }
-      if (arr.length > 10) hist[s.id] = arr.slice(-10);
+      arr.sort((a, b) => a.d.localeCompare(b.d));
+      if (arr.length > 20) hist[s.id] = arr.slice(-20);
     });
     localStorage.setItem('inst-hist', JSON.stringify(hist));
+    instMarkDay(dataDate);   // 這一天的全市場法人資料已完整記錄
   } catch {}
 
   outlookData.instTotal = { foreign, investment, dealer, total };
@@ -2218,19 +2228,27 @@ function foreignTrend(stockId) {
 }
 
 // 法人連續買/賣超天數（依 inst-hist 逐日累積的真實資料）
-function instStreak(stockId) {
-  let hist = [];
-  try { hist = JSON.parse(localStorage.getItem('inst-hist') || '{}')[stockId] || []; } catch {}
+// opts.who：'fi'＝外資＋投信（預設；自營商多為權證避險，雜訊大）、'i'＝投信、'f'＝外資、'all'＝三大法人
+// 依「有完整資料的市場交易日」逐日往回數；兩個資料日之間若有未知的交易日（網站沒開、尚未補齊）就停，不跨過去
+function instStreak(stockId, opts = {}) {
+  const who = opts.who || 'fi';
+  const hist = instHistAll()[stockId] || [];
   if (hist.length < 2) return null;
-  const net = hist.map(r => (r.f || 0) + (r.i || 0) + (r.dl || 0));
-  const last = net[net.length - 1];
+  const byD = new Map(hist.map(r => [r.d, r]));
+  const days = [...new Set([...instDaysAll(), ...hist.map(r => r.d)])].sort().reverse();
+  const nod = new Set(instNoData());
+  const val = r => !r ? 0 : who === 'i' ? (r.i || 0) : who === 'f' ? (r.f || 0) : who === 'all' ? (r.f || 0) + (r.i || 0) + (r.dl || 0) : (r.f || 0) + (r.i || 0);
+  const last = val(byD.get(days[0]));
   if (!last) return null;
   const dir = last > 0 ? 1 : -1;
-  let days = 0, total = 0;
-  for (let i = net.length - 1; i >= 0; i--) {
-    if (dir > 0 ? net[i] > 0 : net[i] < 0) { days++; total += net[i]; } else break;
+  let n = 0, total = 0, gapStop = false;
+  for (let k = 0; k < days.length; k++) {
+    if (k > 0 && weekdaysBetween(days[k], days[k - 1]).some(x => !nod.has(x))) { gapStop = true; break; }
+    const v = val(byD.get(days[k]));
+    if (dir > 0 ? v > 0 : v < 0) { n++; total += v; } else break;
   }
-  return { dir, days, total };
+  const s = allStocks.find(x => x.id === stockId);
+  return { dir, days: n, total, gapStop, who, pctCap: capPct(s, total) };
 }
 
 // ── 同業比較：產業內相對強度 ────────────────────────────────────────────────
@@ -2308,6 +2326,279 @@ function institutionalCost(stockId) {
   };
 }
 
+// ── 財報口徑與逐季歷史 ───────────────────────────────────────────────────
+// 官方季報彙總常是「今年累計」數字（Q3 = 1~9 月）。先前一律 ×4 年化 → 第 3 季 ROE 被放大 3 倍。
+// 口徑不用猜：拿全市場「季報營收 ÷（最新月營收×3）」的中位數，接近 1 是單季、接近 Q 是累計
+// （同時容許千元／元的單位差）。結果存 fin-basis，個股頁與掃描共用。
+function detectFinBasis(fm, rm) {
+  const qs = {};
+  for (const r of Object.values(fm || {})) { const q = +r.quarter; if (q >= 1 && q <= 4) qs[q] = (qs[q] || 0) + 1; }
+  const Q = +(Object.entries(qs).sort((a, b) => b[1] - a[1])[0]?.[0] || 0);
+  if (!Q) return null;
+  if (Q === 1) return { q: 1, cumulative: null, ratio: null, n: 0 };
+  const ratios = [];
+  for (const [id, r] of Object.entries(fm)) { if (+r.quarter !== Q) continue; const m = rm?.[id]; if (r.revenue > 0 && m?.rev > 0) ratios.push(r.revenue / (m.rev * 3)); }
+  if (ratios.length < 20) {
+    let prev = null; try { prev = JSON.parse(localStorage.getItem('fin-basis') || 'null'); } catch {}
+    return prev && prev.q === Q ? prev : { q: Q, cumulative: null, ratio: null, n: ratios.length };
+  }
+  ratios.sort((a, b) => a - b);
+  const med = ratios[Math.floor(ratios.length / 2)];
+  let best = null;
+  for (const scale of [1, 1000, 0.001]) for (const mult of [1, Q]) {
+    const dd = Math.abs(Math.log(med) - Math.log(mult * scale));
+    if (!best || dd < best.dd) best = { dd, mult };
+  }
+  return { q: Q, cumulative: best.mult === Q, ratio: +med.toFixed(3), n: ratios.length };
+}
+// 年化倍數：累計 4/Q；單季 4；口徑未知時以累計計（低估比高估安全）
+function finAnnualFactor(quarter, basis) { const Q = +quarter || basis?.q || 4; return basis?.cumulative === false ? 4 : 4 / Q; }
+function finBasisTxt(basis) { if (!basis || basis.q === 1) return '第一季（單季＝累計）'; return basis.cumulative === false ? '官方季報為單季數字' : basis.cumulative ? `官方季報為今年累計（1~${basis.q} 季），已換算年化` : '口徑未能確認，以累計保守換算'; }
+let _finBasis = null;
+async function loadFundamentalsAll() {
+  const [fm, bm, rm] = await Promise.all([fetchFinancialsAll().catch(() => null), fetchBalanceSheetAll().catch(() => null), fetchRevenueAll().catch(() => null)]);
+  if (!fm && !bm) return;
+  const basis = fm ? detectFinBasis(fm, rm) : null;
+  if (basis) { _finBasis = basis; try { localStorage.setItem('fin-basis', JSON.stringify(basis)); } catch {} }
+  for (const s of allStocks) {
+    const f = fm?.[s.id], b = bm?.[s.id];
+    if (!f && !b) continue;
+    const fin = { ...(f || {}) };
+    if (b) Object.assign(fin, { assets: b.assets, liab: b.liab, equity: b.equity, bps: b.bps, debtRatio: b.debtRatio });
+    // ROE 只在同一期的損益與權益才算（期別不同就不湊）
+    if (fin.netInc != null && fin.equity > 0 && (!b || !f || (b.year === f.year && b.quarter === f.quarter)))
+      fin.roe = +(fin.netInc / fin.equity * 100 * finAnnualFactor(fin.quarter, basis)).toFixed(1);
+    s._fin = fin;
+  }
+  recordFinHistAll(basis);
+  for (const s of allStocks) { try { s._finTrend = finTrend(s.id); } catch {} }
+  bumpDataVer();
+  try { renderFocusStocks(); } catch {}
+}
+// 逐季歷史：先前只在點開個股頁時才記，推薦流程從沒用到。現在全部掃描股都記（最多 8 季）
+function recordFinHistAll(basis) {
+  let hist = {}; try { hist = JSON.parse(localStorage.getItem('fin-hist') || '{}'); } catch {}
+  const keep = new Set([...allStocks.map(s => s.id), ...getHoldings().map(h => h.id)]);
+  for (const id of Object.keys(hist)) if (!keep.has(id)) delete hist[id];
+  for (const s of allStocks) {
+    const f = s._fin; if (!f?.year || !f?.quarter) continue;
+    const period = `${f.year}Q${f.quarter}`;
+    const rec = { period, revenue: f.revenue ?? null, gross: f.gross ?? null, netInc: f.netInc ?? null, eps: f.eps ?? null,
+                  grossMargin: f.grossMargin != null ? +f.grossMargin.toFixed(2) : null, netMargin: f.netMargin != null ? +f.netMargin.toFixed(2) : null,
+                  roe: f.roe ?? null, cum: basis?.q === 1 ? null : (basis?.cumulative ?? true), src: 'official' };
+    const arr = hist[s.id] = hist[s.id] || [];
+    const i = arr.findIndex(x => x.period === period);
+    if (i >= 0) { if (arr[i].src !== 'official' || arr[i].eps !== rec.eps) arr[i] = rec; } else arr.push(rec);
+    arr.sort((a, b) => a.period.localeCompare(b.period, 'en', { numeric: true }));
+    hist[s.id] = arr.slice(-8);
+  }
+  try { localStorage.setItem('fin-hist', JSON.stringify(hist)); } catch {}
+}
+// 財報趨勢：今年這一期 vs 去年同一期（同口徑才比；累計對累計、單季對單季）
+function finTrend(stockId) {
+  let arr = []; try { arr = JSON.parse(localStorage.getItem('fin-hist') || '{}')[stockId] || []; } catch {}
+  if (!arr.length) return null;
+  const cur = arr[arr.length - 1];
+  const m = String(cur.period).match(/^(\d+)Q(\d)$/); if (!m) return null;
+  const lyP = `${+m[1] - 1}Q${m[2]}`;
+  const prev = arr.find(x => x.period === lyP && (x.cum ?? null) === (cur.cum ?? null)) || arr.find(x => x.period === lyP && +m[2] === 1);
+  if (!prev) return { pending: true, n: arr.length, period: cur.period };
+  const out = { period: cur.period, lyPeriod: lyP, cur, prev, epsYoY: null, turnaround: false, turnLoss: false, gmDelta: null };
+  if (cur.eps != null && prev.eps != null) {
+    if (prev.eps > 0) out.epsYoY = +((cur.eps - prev.eps) / prev.eps * 100).toFixed(1);
+    else if (cur.eps > 0) out.turnaround = true;
+    if (prev.eps > 0 && cur.eps <= 0) out.turnLoss = true;
+  }
+  if (cur.grossMargin != null && prev.grossMargin != null) out.gmDelta = +(cur.grossMargin - prev.grossMargin).toFixed(2);
+  const parts = [];
+  if (out.turnaround) parts.push(`EPS 由去年同期 ${prev.eps} 轉為 ${cur.eps}（轉虧為盈）`);
+  else if (out.turnLoss) parts.push(`EPS 由去年同期 ${prev.eps} 轉為 ${cur.eps}（轉盈為虧）`);
+  else if (out.epsYoY != null) parts.push(`EPS ${cur.eps}，較去年同期 ${prev.eps} ${out.epsYoY >= 0 ? '+' : ''}${out.epsYoY}%`);
+  if (out.gmDelta != null) parts.push(`毛利率 ${cur.grossMargin.toFixed(1)}%（${out.gmDelta >= 0 ? '+' : ''}${out.gmDelta.toFixed(1)}pp）`);
+  out.txt = `${cur.period} ${parts.join('、')}${cur.cum ? '（今年累計對去年同期累計）' : ''}`;
+  return out;
+}
+// FinMind 補齊「去年同一期」（有 token 才跑，候選股優先）：
+// FinMind 給的是單季值；官方若是累計，就把去年 Q1~Q 加總成同口徑。
+// 先拿 FinMind 換算出的「今年這一期」和官方數字比對，對得上才寫入（自我驗證，對不上就不用）。
+async function backfillFinHistFinMind(ids, limit = 8) {
+  const token = finmindToken(); if (!token) return 0;
+  let hist = {}; try { hist = JSON.parse(localStorage.getItem('fin-hist') || '{}'); } catch {}
+  let added = 0, tried = 0;
+  for (const id of ids) {
+    if (tried >= limit) break;
+    const tr = (() => { try { return finTrend(id); } catch { return null; } })();
+    if (!tr?.pending) continue;
+    const arr = hist[id] || []; const cur = arr[arr.length - 1];
+    const m = String(cur?.period || '').match(/^(\d+)Q(\d)$/); if (!m) continue;
+    tried++;
+    const rocY = +m[1], Q = +m[2], adY = rocY + 1911;
+    const url = `https://api.finmindtrade.com/api/v4/data?dataset=TaiwanStockFinancialStatements&data_id=${encodeURIComponent(id)}&start_date=${adY - 1}-01-01&token=${encodeURIComponent(token)}`;
+    let rows = null;
+    try { const res = await fetchWithTimeout(url, 10000); if (res) rows = (await res.json())?.data; } catch {}
+    if (!Array.isArray(rows) || !rows.length) continue;
+    const by = {};   // `${year}Q${q}` → { EPS, Revenue, GrossProfit }
+    for (const r of rows) {
+      const d = String(r.date || ''); const mm = +d.slice(5, 7); const yy = +d.slice(0, 4);
+      if (!yy || ![3, 6, 9, 12].includes(mm)) continue;
+      const key = `${yy}Q${mm / 3}`;
+      if (['EPS', 'Revenue', 'GrossProfit'].includes(r.type)) (by[key] = by[key] || {})[r.type] = +r.value;
+    }
+    const agg = (y, q, cum) => {
+      const qs = cum ? Array.from({ length: q }, (_, i) => i + 1) : [q];
+      const vals = qs.map(k => by[`${y}Q${k}`]); if (vals.some(v => !v)) return null;
+      const sum = t => vals.every(v => v[t] != null) ? vals.reduce((a, v) => a + v[t], 0) : null;
+      return { eps: sum('EPS'), revenue: sum('Revenue'), gross: sum('GrossProfit') };
+    };
+    const cum = cur.cum === true;
+    const curFM = agg(adY, Q, cum), lyFM = agg(adY - 1, Q, cum);
+    if (!lyFM || lyFM.eps == null) continue;
+    // 自我驗證：今年這一期 EPS 與官方相差 ≤15%（或差距 ≤0.05 元）才採用
+    const ok = curFM?.eps != null && cur.eps != null && (Math.abs(curFM.eps - cur.eps) <= Math.max(0.05, Math.abs(cur.eps) * 0.15));
+    if (!ok) continue;
+    const period = `${rocY - 1}Q${Q}`;
+    if (arr.some(x => x.period === period)) continue;
+    arr.push({ period, revenue: lyFM.revenue, gross: lyFM.gross, netInc: null, eps: +lyFM.eps.toFixed(2),
+               grossMargin: lyFM.revenue > 0 && lyFM.gross != null ? +(lyFM.gross / lyFM.revenue * 100).toFixed(2) : null,
+               netMargin: null, roe: null, cum: cur.cum ?? null, src: 'finmind' });
+    arr.sort((a, b) => a.period.localeCompare(b.period, 'en', { numeric: true }));
+    hist[id] = arr.slice(-8); added++;
+    const s = allStocks.find(x => x.id === id); if (s) { try { localStorage.setItem('fin-hist', JSON.stringify(hist)); s._finTrend = finTrend(id); } catch {} }
+  }
+  if (added) { try { localStorage.setItem('fin-hist', JSON.stringify(hist)); } catch {} bumpDataVer(); }
+  return added;
+}
+
+// ── 公司大小換算：法人張數 → 佔股本 % ─────────────────────────────────────
+function capPct(s, lots) { return s?._capLots > 0 && lots != null ? +(lots / s._capLots * 100).toFixed(3) : null; }
+
+// ── 法人逐日歷史：記錄「哪些交易日有完整資料」，補齊網站沒開的日子 ─────────────
+// 先前連買天數只數網站有開的那幾天，主機關機的日子被直接跳過 → 「連 5 日」可能中間斷過。
+// 解析快取：同一份字串只 JSON.parse 一次（推薦管線每檔會查好幾次，180 檔量測多花約 1 秒）
+const _lsParseCache = {};
+function lsJSON(key, fallback) {
+  let raw = null; try { raw = localStorage.getItem(key); } catch {}
+  const c = _lsParseCache[key];
+  if (c && c.raw === raw) return c.val;
+  let val = fallback; try { val = raw ? JSON.parse(raw) : fallback; } catch {}
+  _lsParseCache[key] = { raw, val };
+  return val;
+}
+function instHistAll() { return lsJSON('inst-hist', {}) || {}; }
+function instDaysAll() {
+  let days = [...(lsJSON('inst-days', []) || [])];
+  if (!days.length) {   // 舊資料遷移：既有個股紀錄的日期都是當時有資料的交易日
+    try {
+      const h = JSON.parse(localStorage.getItem('inst-hist') || '{}'); const set = new Set();
+      for (const arr of Object.values(h)) for (const r of arr || []) if (r?.d) set.add(r.d);
+      days = [...set].sort().slice(-30);
+      if (days.length) localStorage.setItem('inst-days', JSON.stringify(days));
+    } catch {}
+  }
+  return days;
+}
+function instMarkDay(d) { const days = new Set(instDaysAll()); days.add(d); try { localStorage.setItem('inst-days', JSON.stringify([...days].sort().slice(-30))); } catch {} }
+function instNoData() { return [...(lsJSON('inst-nodata', []) || [])]; }
+function instMarkNoData(d) { const s = new Set(instNoData()); s.add(d); try { localStorage.setItem('inst-nodata', JSON.stringify([...s].sort().slice(-40))); } catch {} }
+function weekdaysBetween(a, b) {   // a < x < b 的平日（ISO）
+  const out = []; const d = new Date(a + 'T00:00:00Z'); const end = new Date(b + 'T00:00:00Z');
+  for (d.setUTCDate(d.getUTCDate() + 1); d < end; d.setUTCDate(d.getUTCDate() + 1)) { const w = d.getUTCDay(); if (w !== 0 && w !== 6) out.push(d.toISOString().slice(0, 10)); }
+  return out;
+}
+let _instBfBusy = false;
+async function backfillInstHist(maxReq = 4) {
+  if (_instBfBusy) return 0;
+  _instBfBusy = true;
+  try {
+    const have = new Set(instDaysAll()), nod = new Set(instNoData());
+    const cands = []; const d = new Date(twClock().date + 'T00:00:00Z');
+    for (let i = 0; cands.length < 15 && i < 30; i++) { d.setUTCDate(d.getUTCDate() - 1); const w = d.getUTCDay(); if (w === 0 || w === 6) continue; cands.push(d.toISOString().slice(0, 10)); }
+    const missing = cands.filter(x => !have.has(x) && !nod.has(x)).slice(0, maxReq);
+    let filled = 0;
+    for (const iso of missing) {
+      const r = await fetchT86ByDate(iso.replace(/-/g, ''));
+      if (r === null) continue;                       // 連線失敗：下次再試
+      if (!r.rows.length) { instMarkNoData(iso); continue; }   // 休市
+      const idx = t86ColIdx(r.fields || _t86Fields);
+      let hist = {}; try { hist = JSON.parse(localStorage.getItem('inst-hist') || '{}'); } catch {}
+      const byId = new Map(allStocks.map(s => [s.id, s]));
+      for (const row of r.rows) {
+        const p = parseT86Row(row, idx); const s = byId.get(p.id); if (!s) continue;
+        const arr = hist[p.id] = hist[p.id] || [];
+        if (arr.some(x => x.d === iso)) continue;
+        const bar = s.ohlcv?.find(b => b.time === iso);
+        arr.push({ d: iso, f: p.foreign, i: p.investment, dl: p.dealer, p: bar ? bar.close : null });
+        arr.sort((a, b) => a.d.localeCompare(b.d));
+        hist[p.id] = arr.slice(-20);
+      }
+      try { localStorage.setItem('inst-hist', JSON.stringify(hist)); } catch {}
+      instMarkDay(iso); filled++;
+    }
+    if (filled) bumpDataVer();
+    return filled;
+  } finally { _instBfBusy = false; }
+}
+
+// ── 全上市本益比歷史一次補齊（BWIBBU_d：一個日期一個請求涵蓋所有上市股）──────────
+// 先前要自己累積 40 個交易日才開始判斷估值位階。每輪掃描（非盤中）補 8 天，約兩週補滿半年。
+function peDnum(iso) { return +String(iso).replace(/-/g, '').slice(2); }   // 2026-11-05 → 261105（省空間）
+function peFetchedDays() { try { return JSON.parse(localStorage.getItem('pe-days') || '[]'); } catch { return []; } }
+let _peBfBusy = false;
+async function backfillPeHist(maxReq = 8, spanDays = 120) {
+  if (_peBfBusy || isMarketOpenTW()) return 0;
+  _peBfBusy = true;
+  try {
+    let h = {}; try { h = JSON.parse(localStorage.getItem('pe-hist') || '{}'); } catch {}
+    const listed = allStocks.filter(s => s._fd?.pe > 0 && localStorage.getItem(`mkt:${s.id}`) !== 'tpex');
+    const short = listed.filter(s => (h[s.id] || []).length < 40).length;
+    if (!listed.length || short / listed.length < 0.2) return 0;   // 大多數已有足夠歷史就不補
+    const done = new Set(peFetchedDays());
+    const want = []; const d = new Date(twClock().date + 'T00:00:00Z');
+    for (let i = 0; want.length < spanDays && i < spanDays * 2; i++) { d.setUTCDate(d.getUTCDate() - 1); const w = d.getUTCDay(); if (w === 0 || w === 6) continue; want.push(d.toISOString().slice(0, 10)); }
+    const todo = want.filter(x => !done.has(x)).slice(0, maxReq);
+    const ids = new Set(allStocks.map(s => s.id));
+    let filled = 0;
+    for (const iso of todo) {
+      const m = await fetchPEByDate(iso.replace(/-/g, ''));
+      if (m === null) continue;   // 連線失敗：下次再試
+      const dn = peDnum(iso);
+      for (const [id, pe] of Object.entries(m)) {
+        if (!ids.has(id)) continue;
+        const arr = (h[id] || []).map(x => Array.isArray(x) ? x : [peDnum(x.d), x.pe]);
+        if (!arr.some(x => x[0] === dn)) arr.push([dn, pe]);
+        arr.sort((a, b) => a[0] - b[0]);
+        h[id] = arr.slice(-160);
+      }
+      done.add(iso); filled++;
+    }
+    try { localStorage.setItem('pe-hist', JSON.stringify(h)); localStorage.setItem('pe-days', JSON.stringify([...done].sort().slice(-spanDays - 10))); } catch {}
+    if (filled) { allStocks.forEach(s => { s._pePct = peValuation(s.id, s._fd?.pe); }); bumpDataVer(); }
+    return filled;
+  } finally { _peBfBusy = false; }
+}
+
+// ── 全市場漲跌家數（官方當日行情約 1,800 檔）────────────────────────────────
+// 先前大盤寬度只看自己掃描的約 180 檔（偏大型股）。全市場家數才是真正的盤面寬度。
+function marketBreadthAll() {
+  const m = typeof _dayAllResolved !== 'undefined' ? _dayAllResolved : null;
+  if (!m) return null;
+  let up = 0, down = 0, flat = 0, lu = 0, ld = 0, n = 0; const dates = {};
+  for (const [id, q] of Object.entries(m)) {
+    if (!/^\d{4}$/.test(id) || id.startsWith('00')) continue;
+    if (q?.chg == null || !(q.close > 0)) continue;
+    const prev = q.close - q.chg; if (!(prev > 0)) continue;
+    n++;
+    const pct = q.chg / prev * 100;
+    if (q.chg > 0) up++; else if (q.chg < 0) down++; else flat++;
+    if (pct >= 9.4) lu++; else if (pct <= -9.4) ld++;
+    if (q.date) dates[q.date] = (dates[q.date] || 0) + 1;
+  }
+  if (n < 300) return null;
+  if (down === 0 && up > n * 0.95) return null;   // 漲跌欄沒有正負號（格式變更）→ 不給假數字
+  const date = Object.entries(dates).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+  return { up, down, flat, lu, ld, n, ratio: +(up / ((up + down) || 1)).toFixed(3), date };
+}
+
 // ── 營收動能加速度：YoY 是在改善還是惡化 ────────────────────────────────────
 // 單看本月 YoY 不夠 —— 從 +30% 掉到 +10% 是減速，從 -20% 回到 -5% 是改善。
 // 估值歷史分位：現在的 PE 在自己過去區間的第幾百分位
@@ -2315,7 +2606,7 @@ function peValuation(stockId, curPe) {
   if (!(curPe > 0)) return null;
   let arr = [];
   try { arr = JSON.parse(localStorage.getItem('pe-hist') || '{}')[stockId] || []; } catch {}
-  const pes = arr.map(x => x.pe).filter(v => v > 0);
+  const pes = arr.map(x => Array.isArray(x) ? x[1] : x.pe).filter(v => v > 0);
   if (pes.length < 40) return { pe: +curPe.toFixed(1), n: pes.length, insufficient: true,
     txt: `本益比 ${curPe.toFixed(1)}x（自身歷史樣本 ${pes.length} 日，不足 40 日無法判斷位階 — 系統每日累積中）` };
   const sorted = [...pes].sort((a, b) => a - b);
@@ -2335,7 +2626,17 @@ function peValuation(stockId, curPe) {
 function revenueMomentum(stockId) {
   let hist = [];
   try { hist = JSON.parse(localStorage.getItem('rev-hist') || '{}')[stockId] || []; } catch {}
-  if (hist.length < 2) return null;
+  if (hist.length < 2) {
+    // 官方月營收本來就附「今年累計年增率」：本月年增明顯高於累計＝加速，明顯低於＝減速
+    const r = allStocks.find(x => x.id === stockId)?.rev;
+    if (r?.yoy == null || r?.cumYoy == null) return null;
+    const delta = r.yoy - r.cumYoy;
+    const dir = delta >= 10 ? 1 : delta <= -10 ? -1 : 0;
+    const txt = dir > 0 ? `本月營收年增 ${r.yoy.toFixed(1)}%，高於今年累計 ${r.cumYoy.toFixed(1)}% — 成長加速`
+              : dir < 0 ? `本月營收年增 ${r.yoy.toFixed(1)}%，低於今年累計 ${r.cumYoy.toFixed(1)}% — 成長減速`
+              : `本月營收年增 ${r.yoy.toFixed(1)}%，與今年累計 ${r.cumYoy.toFixed(1)}% 相近 — 動能持平`;
+    return { delta: +delta.toFixed(1), cur: r.yoy, prev: r.cumYoy, months: 1, basis: 'cum', dir, txt };
+  }
   const last = hist[hist.length - 1], prev = hist[hist.length - 2];
   if (last.yoy == null || prev.yoy == null) return null;
   const delta = last.yoy - prev.yoy;
@@ -2775,12 +3076,25 @@ function buildManagerAnalysis(s) {
 
   const streak = instStreak(s.id);
   if (streak && streak.days >= 3) {
-    add(1, streak.dir > 0 ? 1 : -1,
-        `法人連續 ${streak.days} 日${streak.dir > 0 ? '買' : '賣'}超（累計 ${Math.abs(streak.total).toLocaleString()} 張）`, 'chip');
+    // 佔股本越大分量越重：同樣 3,000 張，對大型股是零頭、對小型股是好幾天的成交量
+    const capW = streak.pctCap == null ? 1 : Math.abs(streak.pctCap) >= 1 ? 1.4 : Math.abs(streak.pctCap) >= 0.3 ? 1.15 : Math.abs(streak.pctCap) < 0.05 ? 0.6 : 1;
+    add(capW, streak.dir > 0 ? 1 : -1,
+        `外資＋投信連續 ${streak.days} 日${streak.dir > 0 ? '買' : '賣'}超（累計 ${Math.abs(streak.total).toLocaleString()} 張${streak.pctCap != null ? `，佔股本 ${Math.abs(streak.pctCap).toFixed(2)}%` : ''}）`, 'chip');
     // 籌碼與價格的背離：法人連買但價不漲＝有人趁買盤出貨；連賣但價不跌＝賣壓被吸收。
     // 這比「買超幾張」更能看出籌碼承接力 —— 法人買不動的股票，追進去就是接最後一棒
     if (streak.dir > 0 && ret5 <= -1) add(0.8, -1, `法人連買 ${streak.days} 日但 5 日股價 ${ret5.toFixed(1)}% — 買盤被出貨消化，籌碼承接力弱`, 'chip');
     else if (streak.dir < 0 && ret5 >= 1) add(0.6, 1, `法人連賣 ${streak.days} 日但 5 日股價 +${ret5.toFixed(1)}% — 賣壓被吸收，有人在接`, 'chip');
+  }
+
+  // 投信連買（投信認養）：中小型股最有延續性的籌碼訊號；以佔股本 % 判斷份量，沒有股本資料時用張數保守判斷
+  {
+    const tr = instStreak(s.id, { who: 'i' });
+    if (tr && tr.days >= 3) {
+      const big = tr.pctCap != null ? Math.abs(tr.pctCap) >= 0.2 : Math.abs(tr.total) >= 3000;
+      if (big) add(tr.dir > 0 ? 1.1 : 0.9, tr.dir, `投信連續 ${tr.days} 日${tr.dir > 0 ? '買' : '賣'}超（累計 ${Math.abs(tr.total).toLocaleString()} 張${tr.pctCap != null ? `，佔股本 ${Math.abs(tr.pctCap).toFixed(2)}%` : ''}）${tr.dir > 0 ? '— 投信認養，常有延續性' : '— 投信調節中'}`, 'chip');
+      else notes.push(`投信連 ${tr.days} 日${tr.dir > 0 ? '買' : '賣'}超，但份量小（${tr.pctCap != null ? `佔股本 ${Math.abs(tr.pctCap).toFixed(2)}%` : `${Math.abs(tr.total).toLocaleString()} 張`}）`);
+    }
+    if (streak?.gapStop && streak.days >= 1) notes.push('法人連買賣天數只算到資料缺漏日為止（網站未開的日子補齊後會更新）');
   }
 
   if (oi) {
@@ -2880,8 +3194,26 @@ function buildManagerAnalysis(s) {
     if (fin.netMargin != null && fin.netMargin < 0) add(1, -1, `本業虧損（淨利率 ${fin.netMargin.toFixed(1)}%）`, 'fund');
     else if (fin.grossMargin >= 35 && fin.netMargin > 8) add(0.8, 1, `高獲利品質（毛利率 ${fin.grossMargin.toFixed(0)}%、淨利率 ${fin.netMargin.toFixed(0)}%）`, 'fund');
     else if (fin.grossMargin != null && fin.grossMargin < 10) notes.push(`毛利率僅 ${fin.grossMargin.toFixed(1)}%，缺乏定價能力`);
-    if (fin.roe >= 15) add(0.5, 1, `ROE ${fin.roe.toFixed(0)}%（資本運用效率佳）`, 'fund');
+    if (fin.roe >= 15) add(0.5, 1, `ROE ${fin.roe.toFixed(0)}%（年化，資本運用效率佳）`, 'fund');
+    else if (fin.roe != null && fin.roe < 0) add(0.5, -1, `ROE ${fin.roe.toFixed(0)}%（年化，本期虧損）`, 'fund');
     if (fin.debtRatio >= 70) add(0.5, -1, `負債比 ${fin.debtRatio.toFixed(0)}% 偏高`, 'fund');
+  }
+  // 財報趨勢：今年這一期 vs 去年同期（EPS 成長、轉虧為盈、毛利率變化）
+  {
+    const ft = s._finTrend || (() => { try { return finTrend(s.id); } catch { return null; } })();
+    if (ft && !ft.pending) {
+      if (ft.turnaround) add(1.0, 1, `${ft.txt} — 獲利轉折`, 'fund');
+      else if (ft.turnLoss) add(1.2, -1, `${ft.txt} — 獲利轉折向下`, 'fund');
+      else if (ft.epsYoY != null) {
+        if (ft.epsYoY >= 30) add(1.0, 1, `${ft.txt}（高成長）`, 'fund');
+        else if (ft.epsYoY >= 10) add(0.6, 1, ft.txt, 'fund');
+        else if (ft.epsYoY <= -30) add(1.0, -1, `${ft.txt}（獲利衰退）`, 'fund');
+        else if (ft.epsYoY <= -10) add(0.6, -1, ft.txt, 'fund');
+        else notes.push(ft.txt);
+      }
+      if (ft.gmDelta != null && ft.gmDelta >= 2) add(0.5, 1, `毛利率較去年同期 +${ft.gmDelta.toFixed(1)}pp — 產品組合或定價改善`, 'fund');
+      else if (ft.gmDelta != null && ft.gmDelta <= -3) add(0.5, -1, `毛利率較去年同期 ${ft.gmDelta.toFixed(1)}pp — 獲利能力下滑`, 'fund');
+    } else if (ft?.pending) notes.push(`財報趨勢累積中（已記錄 ${ft.n} 季，需去年同期才能比較${finmindToken() ? '；FinMind 補齊中' : '；設定 FinMind token 可立即補齊'}）`);
   }
 
   // ⑦ 趨勢結構、型態與動能背離（專業分析的核心判斷）
@@ -3290,7 +3622,9 @@ function buildEntryPlan(s, m, opts = {}) {
   const streak = instStreak(s.id);
   if (s.foreign > 1000) support.chips.push(`外資買超 ${s.foreign.toLocaleString()} 張`);
   else if (s.foreign > 200) support.chips.push(`外資小幅買超 ${s.foreign.toLocaleString()} 張`);
-  if (streak?.dir > 0 && streak.days >= 2) support.chips.push(`法人連 ${streak.days} 日買超（累計 ${streak.total.toLocaleString()} 張）`);
+  if (streak?.dir > 0 && streak.days >= 2) support.chips.push(`外資＋投信連 ${streak.days} 日買超（累計 ${streak.total.toLocaleString()} 張${streak.pctCap != null ? `，佔股本 ${streak.pctCap.toFixed(2)}%` : ''}）`);
+  { const tr = instStreak(s.id, { who: 'i' }); if (tr?.dir > 0 && tr.days >= 3) support.chips.push(`投信連 ${tr.days} 日買超${tr.pctCap != null ? `（佔股本 ${tr.pctCap.toFixed(2)}%）` : ''}`); }
+  if (s._finTrend && !s._finTrend.pending && (s._finTrend.turnaround || s._finTrend.epsYoY >= 10)) support.fund.push(s._finTrend.txt);
   if (s.investment > 500) support.chips.push(`投信買超 ${s.investment.toLocaleString()} 張`);
   if (m.oi?.shortFinRatio >= 30) support.chips.push(`券資比 ${m.oi.shortFinRatio.toFixed(0)}%，具軋空動能`);
   if (m.oi?.dFin < 0 && s.foreign > 0) support.chips.push('融資減少但外資買進，籌碼由散戶轉入法人');
@@ -4516,7 +4850,7 @@ async function renderAnalysisPanels(s, inst) {
       <div class="fund-block" style="margin-top:10px">
         <div class="fund-block-ttl">財務體質</div>
         <table class="qt-table"><tbody>
-          ${fin.roe != null ? `<tr><td style="color:var(--text3)">ROE（單季年化）</td><td>${pct(fin.roe, 15, 5)}</td></tr>` : ''}
+          ${fin.roe != null ? `<tr><td style="color:var(--text3)">ROE（年化）<div style="font-size:0.62rem">${(() => { try { return finBasisTxt(JSON.parse(localStorage.getItem('fin-basis') || 'null')); } catch { return ''; } })()}</div></td><td>${pct(fin.roe, 15, 5)}</td></tr>` : ''}
           ${fin.debtRatio != null ? `<tr><td style="color:var(--text3)">負債比率</td><td><span style="color:${fin.debtRatio <= 40 ? 'var(--bull)' : fin.debtRatio >= 70 ? 'var(--bear)' : 'var(--text2)'};font-weight:600">${fin.debtRatio.toFixed(1)}%</span></td></tr>` : ''}
           ${fin.bps != null ? `<tr><td style="color:var(--text3)">每股淨值</td><td>${fin.bps.toFixed(2)} 元</td></tr>` : ''}
           ${fin.equity != null ? `<tr><td style="color:var(--text3)">股東權益</td><td>${money(fin.equity)}</td></tr>` : ''}
@@ -6002,7 +6336,7 @@ const SYNC_KEYS = [
   'trade-journal', 'exdiv-hist', 'auto-stocks', 'backtest-result',
   'capital', 'max-accept-loss', 'finmind-token',
   'tg-token', 'tg-chatid', 'tg-enabled', 'tg-sig', 'tg-event', 'tg-focus',
-  'bull-threshold', 'bear-threshold', 'refresh-interval', 'timeframe', 'ohlcv-src', 'universe-mode', 'scan-stats', 'fam-daily', 'fam-daily-res',
+  'bull-threshold', 'bear-threshold', 'refresh-interval', 'timeframe', 'ohlcv-src', 'universe-mode', 'scan-stats', 'inst-days', 'inst-nodata', 'fin-basis', 'pe-days', 'fam-daily', 'fam-daily-res',
   'notif-bull-thr', 'notif-bear-thr', 'signal-master',
   // 近期新增的設定與學習鍵 —— 匯出／匯入與換裝置都要帶到
   'edge-gate', 'signal-volume', 'host-mode', 'tg-inbound',
@@ -8265,6 +8599,7 @@ function instAndVolumeSummary() {
     const f = (n) => `${n >= 0 ? '+' : ''}${Math.round(n).toLocaleString()} 張`;
     out.push(`外資 ${f(it.foreign)}／投信 ${f(it.investment)}／自營商 ${f(it.dealer)}`);
   }
+  try { const mb = marketBreadthAll(); if (mb) out.push(`全市場 上漲 ${mb.up}／下跌 ${mb.down} 家（漲停 ${mb.lu}／跌停 ${mb.ld}）— ${mb.ratio >= 0.65 ? '普漲' : mb.ratio <= 0.35 ? '普跌' : '漲跌互見'}${mb.date ? `（${mb.date.slice(5)}）` : ''}`); } catch {}
   const tv = outlookData.turnover;
   if (tv) out.push(`大盤成交 ${(tv.amount / 1e8).toFixed(0)} 億（20 日均量的 ${tv.ratio.toFixed(2)} 倍）— ${tv.verdict.split(' —')[0]}`);
   // 掃描池的量能變化（今日量 vs 20 日均量的中位數）
@@ -11419,8 +11754,11 @@ function entryQuality(s, m, p) {
   const st = instStreak(s.id);
   if (st?.dir > 0 && st.days >= 3) { chip += 8; chipTxt.push(`法人連 ${st.days} 日買超`); }
   else if (st?.dir > 0 && st.days >= 2) { chip += 5; chipTxt.push(`法人連 ${st.days} 日買超`); }
+  if (st?.dir > 0 && st.pctCap != null && st.pctCap >= 0.3) { chip += 3; chipTxt.push(`累計佔股本 ${st.pctCap.toFixed(2)}%`); }
+  const trQ = instStreak(s.id, { who: 'i' });
   if (whaleFor(s.id)) { chip += 7; chipTxt.push('大戶訊號（已過陷阱檢查）'); }
-  else if (s.investment > 500) { chip += 3; chipTxt.push('投信買超'); }
+  else if (trQ?.dir > 0 && trQ.days >= 3 && (trQ.pctCap != null ? trQ.pctCap >= 0.2 : trQ.total >= 3000)) { chip += 5; chipTxt.push(`投信連 ${trQ.days} 日買超${trQ.pctCap != null ? `（佔股本 ${trQ.pctCap.toFixed(2)}%）` : ''}`); }
+  else if (capPct(s, s.investment) != null ? capPct(s, s.investment) >= 0.05 : s.investment > 500) { chip += 3; chipTxt.push('投信買超'); }
   // 慢變數籌碼：外資持股比率上升、千張大戶增持 —— 比單日買賣超更難造假
   if (s._fgnTrend?.delta > 0) { chip += 3; chipTxt.push(`外資持股比率 +${s._fgnTrend.delta}pp`); }
   if (s._tdccTrend?.dir > 0) { chip += 3; chipTxt.push('千張大戶增持'); }
@@ -11454,6 +11792,12 @@ function entryQuality(s, m, p) {
       if (s._fd.pe < 15) { fp += 3; ft.push(`本益比 ${s._fd.pe.toFixed(1)}x 偏低`); }
       else if (s._fd.pe < 25) { fp += 2; ft.push(`本益比 ${s._fd.pe.toFixed(1)}x`); }
       else ft.push(`本益比 ${s._fd.pe.toFixed(1)}x 偏高`);
+    }
+    const ftQ = s._finTrend;
+    if (ftQ && !ftQ.pending) {
+      any = true;
+      if (ftQ.turnaround || (ftQ.epsYoY != null && ftQ.epsYoY >= 20)) { fp += 3; ft.push(ftQ.turnaround ? 'EPS 轉虧為盈' : `EPS 年增 ${ftQ.epsYoY}%`); }
+      else if (ftQ.turnLoss || (ftQ.epsYoY != null && ftQ.epsYoY <= -30)) ft.push(ftQ.turnLoss ? 'EPS 轉盈為虧' : `EPS 年減 ${Math.abs(ftQ.epsYoY)}%`);
     }
     if (fin?.debtRatio != null) {
       any = true;
@@ -11828,6 +12172,8 @@ function evalEntry(s, env) {
     const yoy = s.rev?.yoy, nm = s._fin?.netMargin, pz = s._pePct?.zone;
     if (yoy != null && yoy <= -20 && (nm < 0 || pz === 'high')) return fail('fundbad', `月營收年減 ${Math.abs(yoy).toFixed(0)}% 且${nm < 0 ? '本業虧損' : '本益比在自身歷史高檔'} — 基本面不支撐，不追反彈`);
     if (nm != null && nm < 0 && yoy != null && yoy < 0) return fail('fundbad', `本業虧損（淨利率 ${nm.toFixed(1)}%）且營收年減 ${Math.abs(yoy).toFixed(0)}%`);
+    const ftG = s._finTrend;
+    if (ftG && !ftG.pending && (ftG.turnLoss || (ftG.epsYoY != null && ftG.epsYoY <= -50)) && yoy != null && yoy < 0) return fail('fundbad', `${ftG.turnLoss ? 'EPS 轉盈為虧' : `EPS 較去年同期 ${ftG.epsYoY}%`}且營收仍在衰退 — 獲利惡化中`);
     ok('fundbad', yoy != null || nm != null ? `基本面未衰退${yoy != null ? `（營收年增 ${yoy >= 0 ? '+' : ''}${yoy.toFixed(0)}%${nm != null ? `、淨利率 ${nm.toFixed(0)}%` : ''}）` : ''}` : '無基本面資料（未擋，品質分中性）');
   }
   // 進場品質：研判強（該不該買）之外，還要進場點好（現在買好不好）
