@@ -2796,6 +2796,7 @@ function famDailyTrack() {
   }
   // 2) 對答案：記錄日之後有 ≥5 根日 K 的條目
   const res = famDailyRes();
+  const gateRes = gateResAll();
   let resolvedAny = false;
   for (const d of log) {
     if (d.resolved) continue;
@@ -2811,17 +2812,24 @@ function famDailyTrack() {
       const win = bars.slice(i0, i0 + 5);
       const ret = (win[4].close - r.px) / r.px * 100;
       const sign = Math.abs(ret) < 0.5 ? 0 : Math.sign(ret);
-      const out = { f: {}, s: null, r: null, g: r.g || null, q: r.q ?? null, ret: +ret.toFixed(2) };
+      const out = { f: {}, s: null, r: null };
+      // 門檻實證另存 [日期, 門檻, 5 日報酬, 品質分]：同一天的股票才能互相比較（扣掉當天大盤漲跌）
+      if (r.g) gateRes.push([peDnum(d.date), r.g, +ret.toFixed(2), r.q ?? null]);
       for (const [fam, c] of Object.entries(r.f)) if (sign !== 0) out.f[fam] = Math.sign(c) === sign ? 1 : 0;
       if (r.sup > 0) { const tested = win.some(b => b.low <= r.sup * 1.015); if (tested) out.s = win.some(b => b.close < r.sup * 0.99) ? 0 : 1; }
       if (r.res > 0) { const tested = win.some(b => b.high >= r.res * 0.985); if (tested) out.r = win.some(b => b.close > r.res * 1.01) ? 0 : 1; }
-      res.push(out); r.done = true; done++; resolvedAny = true;
+      // 只有家族或支撐壓力有內容才進日評紀錄：純門檻列會把家族命中率的取樣窗口擠掉
+      if (Object.keys(out.f).length || out.s != null || out.r != null) res.push(out);
+      r.done = true; done++; resolvedAny = true;
     }
     if (total && done === total) d.resolved = true;
   }
   const trimmed = log.filter(d => !d.resolved || tradingDaysBetween(d.date, today) <= 10).slice(-30);
   try { localStorage.setItem(FAM_DAILY_KEY, JSON.stringify(trimmed)); } catch {}
-  if (resolvedAny) { try { localStorage.setItem(FAM_DAILY_RES, JSON.stringify(res.slice(-1500))); } catch {} }
+  if (resolvedAny) {
+    try { localStorage.setItem(FAM_DAILY_RES, JSON.stringify(res.slice(-1500))); } catch {}
+    try { localStorage.setItem(GATE_RES_KEY, JSON.stringify(gateRes.slice(-6000))); } catch {}   // 約 30 個交易日
+  }
   return { days: trimmed.length, resolved: res.length };
 }
 // 日評家族命中率（最近 600 個股日）
@@ -2837,10 +2845,25 @@ function familyAccuracyDaily() {
 // 擋掉的股票之後真的比較差嗎？比較對象是「通過全部門檻」的股票（A＋B 級）。
 // 規則依序檢查，一檔只算在它第一個沒過的門檻上。只報告、不自動放寬（放寬標準由人決定）。
 const GATE_MIN_N = 40;
+const GATE_RES_KEY = 'gate-res';
+function gateResAll() { try { return JSON.parse(localStorage.getItem(GATE_RES_KEY) || '[]'); } catch { return []; } }
+// 全池層級的門檻（組合風險已滿、回撤斷路器、無經驗證優勢、資料過期）會在某些天擋掉「每一檔」，
+// 拿來和通過者比沒有意義 —— 列出但不判定
+const GATE_SYSTEM = new Set(['heat', 'breaker', 'noedge', 'stale']);
 function gateEffectiveness() {
-  const rows = famDailyRes().filter(r => r.g && r.ret != null).slice(-1500);
+  const rows = gateResAll().map(x => ({ d: x[0], g: x[1], ret: x[2], q: x[3] })).filter(r => r.g && r.ret != null);
+  // 超額報酬＝個股 5 日報酬 − 同一天全部記錄股票的平均：大盤漲跌不再混進比較
+  const byDay = {};
+  for (const r of rows) { const o = byDay[r.d] = byDay[r.d] || { s: 0, n: 0 }; o.s += r.ret; o.n++; }
+  for (const r of rows) r.ex = r.ret - byDay[r.d].s / byDay[r.d].n;
   const cost = (() => { try { return tradeCostPct('long'); } catch { return 0.6; } })();
-  const agg = arr => arr.length ? { n: arr.length, avg: +(arr.reduce((a, r) => a + r.ret, 0) / arr.length).toFixed(2), win: Math.round(arr.filter(r => r.ret > cost).length / arr.length * 100) } : { n: 0, avg: null, win: null };
+  const agg = arr => arr.length ? {
+    n: arr.length, days: new Set(arr.map(r => r.d)).size,
+    avg: +(arr.reduce((a, r) => a + r.ret, 0) / arr.length).toFixed(2),
+    ex: +(arr.reduce((a, r) => a + r.ex, 0) / arr.length).toFixed(2),
+    win: Math.round(arr.filter(r => r.ret > cost).length / arr.length * 100),
+    beat: Math.round(arr.filter(r => r.ex > 0).length / arr.length * 100),
+  } : { n: 0, days: 0, avg: null, ex: null, win: null, beat: null };
   const passed = agg(rows.filter(r => r.g === 'A' || r.g === 'B'));
   const a = agg(rows.filter(r => r.g === 'A')), b = agg(rows.filter(r => r.g === 'B'));
   const gates = [];
@@ -2848,12 +2871,13 @@ function gateEffectiveness() {
     const g = agg(rows.filter(r => r.g === k));
     if (!g.n) continue;
     let verdict = 'acc', txt = `樣本 ${g.n}／${GATE_MIN_N}，累積中`;
-    if (g.n >= GATE_MIN_N && passed.n >= GATE_MIN_N) {
-      const dAvg = +(g.avg - passed.avg).toFixed(2), dWin = g.win - passed.win;
-      if (dAvg <= -0.5 || dWin <= -5) { verdict = 'good'; txt = `有效：擋掉的股票 5 日平均 ${g.avg}%、勝率 ${g.win}%，比通過的差（${dAvg}pp／${dWin}pp）`; }
-      else if (dAvg >= 0 && dWin >= 0) { verdict = 'loose'; txt = `可能多餘：擋掉的股票 5 日平均 ${g.avg}%、勝率 ${g.win}%，不比通過的差 — 這道門檻可能只是在減少交易數`; }
-      else { verdict = 'flat'; txt = `效果不明顯：擋掉的 ${g.avg}%／${g.win}%，通過的 ${passed.avg}%／${passed.win}%`; }
-    }
+    if (GATE_SYSTEM.has(k)) { verdict = 'sys'; txt = '全池層級的門檻（會擋掉當天每一檔），不用個股表現判定'; }
+    else if (g.n >= GATE_MIN_N && passed.n >= GATE_MIN_N && g.days >= 5) {
+      const dEx = +(g.ex - passed.ex).toFixed(2), dBeat = g.beat - passed.beat;
+      if (dEx <= -0.5 || dBeat <= -5) { verdict = 'good'; txt = `有效：擋掉的股票比通過的少賺 ${Math.abs(dEx)}pp（扣除當天大盤），跑贏當日平均的比例低 ${Math.abs(dBeat)}pp`; }
+      else if (dEx >= 0 && dBeat >= 0) { verdict = 'loose'; txt = `可能多餘：擋掉的股票扣除大盤後不比通過的差（${dEx >= 0 ? '+' : ''}${dEx}pp）— 這道門檻可能只是在減少交易數`; }
+      else { verdict = 'flat'; txt = `效果不明顯：超額報酬差 ${dEx}pp、跑贏比例差 ${dBeat}pp`; }
+    } else if (g.n >= GATE_MIN_N && g.days < 5) txt = `樣本集中在 ${g.days} 天，需跨 5 個交易日以上才判定`;
     gates.push({ k, name: FUNNEL_LABELS[k], ...g, verdict, txt });
   }
   gates.sort((x, y) => y.n - x.n);
@@ -2862,13 +2886,13 @@ function gateEffectiveness() {
 function gateEffectHTML() {
   const G = gateEffectiveness();
   if (!G.rows) return '<div style="font-size:0.72rem;color:var(--text3)">🚦 門檻實證：每天收盤後記錄每檔卡在哪道門檻，5 個交易日後對答案（樣本累積中）</div>';
-  const col = { good: 'var(--bull)', loose: 'var(--yellow)', flat: 'var(--text2)', acc: 'var(--text3)' };
-  const lbl = { good: '✓ 有效', loose: '⚠ 可能多餘', flat: '— 不明顯', acc: '… 累積中' };
-  const fmt = o => o.n ? `${o.avg >= 0 ? '+' : ''}${o.avg}%／勝 ${o.win}%（n=${o.n}）` : '—';
+  const col = { good: 'var(--bull)', loose: 'var(--yellow)', flat: 'var(--text2)', acc: 'var(--text3)', sys: 'var(--text3)' };
+  const lbl = { good: '✓ 有效', loose: '⚠ 可能多餘', flat: '— 不明顯', acc: '… 累積中', sys: '· 全池層級' };
+  const fmt = o => o.n ? `5 日 ${o.avg >= 0 ? '+' : ''}${o.avg}%・扣大盤 ${o.ex >= 0 ? '+' : ''}${o.ex}pp・跑贏當日平均 ${o.beat}%（n=${o.n}）` : '—';
   return `<div style="padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.02);margin-bottom:8px">
-    <div style="font-size:0.72rem;font-weight:700;color:var(--text1)">🚦 推薦門檻實證 <span style="font-size:0.64rem;color:var(--text3);font-weight:400">被每道門檻擋掉的股票 5 個交易日後的平均報酬與勝率（扣成本 ${G.cost}%），對照通過全部門檻者；只報告，不自動放寬</span></div>
+    <div style="font-size:0.72rem;font-weight:700;color:var(--text1)">🚦 推薦門檻實證 <span style="font-size:0.64rem;color:var(--text3);font-weight:400">被每道門檻擋掉的股票 5 個交易日後的表現，扣掉同一天大盤平均後對照通過全部門檻者；只報告，不自動放寬</span></div>
     <div style="font-size:0.7rem;color:var(--text2);margin:4px 0">通過全部門檻：${fmt(G.passed)}｜其中 A 級：${fmt(G.a)}｜B 級：${fmt(G.b)}</div>
-    ${G.gates.map(g => `<div style="display:flex;gap:8px;font-size:0.68rem;line-height:1.5;padding:3px 0;border-top:1px solid rgba(255,255,255,0.04)"><span style="flex:none;width:72px;color:${col[g.verdict]};font-weight:700">${lbl[g.verdict]}</span><span style="flex:none;width:96px;color:var(--text1)">${g.name}</span><span style="color:var(--text3)">${g.verdict === 'acc' ? g.txt : `${fmt(g)}｜${g.txt.split('：')[0]}`}</span></div>`).join('')}
+    ${G.gates.map(g => `<div style="display:flex;gap:8px;font-size:0.68rem;line-height:1.5;padding:3px 0;border-top:1px solid rgba(255,255,255,0.04)"><span style="flex:none;width:72px;color:${col[g.verdict]};font-weight:700">${lbl[g.verdict]}</span><span style="flex:none;width:96px;color:var(--text1)">${g.name}</span><span style="color:var(--text3)">${g.verdict === 'acc' || g.verdict === 'sys' ? g.txt : `${fmt(g)}｜${g.txt.split('：')[0]}`}</span></div>`).join('')}
   </div>`;
 }
 
@@ -3973,7 +3997,7 @@ function buildEntryPlan(s, m, opts = {}) {
   if (tuned?.targetR != null && mode !== 'meanrev' && mode !== 'trail') {
     // 調參採用的固定 R 目標：驗證段證明「拿到就走」比等壓力區更划算時才會出現
     const tg = +(lo + r * tuned.targetR).toFixed(2);
-    plan = { ...plan, t1: tg, t2: +(tg * 1.03).toFixed(2), holdOn: false, rr: tuned.targetR, rewardPct1: (tg - lo) / lo * 100, rewardPct2: (tg * 1.03 - lo) / lo * 100, rrWarn: null,
+    plan = { ...plan, reach: null, t1: tg, t2: +(tg * 1.03).toFixed(2), holdOn: false, rr: tuned.targetR, rewardPct1: (tg - lo) / lo * 100, rewardPct2: (tg * 1.03 - lo) / lo * 100, rrWarn: null,
       targetNote: `調參目標：固定 ${tuned.targetR}R（${tg}）— 實驗室驗證段顯示在此池「拿到就走」的期望值優於等壓力區`,
       scale: { ...scale, x1: `觸及 ${tg}（${tuned.targetR}R）全出`, x2: null }, netReward1: +((tg - lo) / lo * 100 - costPct).toFixed(2) };
   }
@@ -3985,14 +4009,14 @@ function buildEntryPlan(s, m, opts = {}) {
     const lo2 = +Math.min(price, Math.max(st2 + atr * 0.3, price - atr * 0.5)).toFixed(2), hi2 = +(price * 1.005).toFixed(2);
     const r2 = lo2 - st2;
     const tgt = a.ema20 && a.ema20 >= lo2 + r2 * 0.8 ? +a.ema20.toFixed(2) : +(lo2 + r2 * 1.5).toFixed(2);
-    plan = { ...plan, lo: lo2, hi: hi2, stop: st2, riskPct: r2 / lo2 * 100, t1: tgt, t2: +(tgt * 1.03).toFixed(2), holdOn: false,
+    plan = { ...plan, reach: null, lo: lo2, hi: hi2, stop: st2, riskPct: r2 / lo2 * 100, t1: tgt, t2: +(tgt * 1.03).toFixed(2), holdOn: false,
       rr: r2 > 0 ? (tgt - lo2) / r2 : null, rewardPct1: (tgt - lo2) / lo2 * 100, rewardPct2: (tgt * 1.03 - lo2) / lo2 * 100,
       targetNote: `均值回歸：目標為回到 EMA20 ${tgt}（短線超賣的均值），到了就走；10 個交易日沒回去就時間停損`,
       stopBasis: [`近 2 日低點 ${low2.toFixed(2)} 再下 2%（止穩失敗即認錯）`, `上限 ${(cap2 / atr).toFixed(1)}×ATR`], rrWarn: null,
       scale: { e1: `於 ${lo2}~${hi2} 一次進場（均值回歸不分批加碼）`, e2: '跌破止穩低點不補', x1: `回到 EMA20 ${tgt} 全出`, x2: null } };
   } else if (mode === 'trail') {
     const tr3 = +Math.max(price - atr * 3, a.ema20 || 0).toFixed(2);
-    plan = { ...plan, holdOn: true, t1: null, t2: null, rr: null, rewardPct1: null, rewardPct2: null, trail: tr3, rrWarn: null,
+    plan = { ...plan, reach: null, holdOn: true, t1: null, t2: null, rr: null, rewardPct1: null, rewardPct2: null, trail: tr3, rrWarn: null,
       targetNote: `動能續抱：不設固定目標，吊燈停損（最高收盤 −3×ATR，目前 ${tr3}）只升不降，讓行情自己決定何時結束`,
       scale: { ...scale, x1: null, x2: `吊燈停損 ${tr3} 跟到底（+1R 後上移至成本以上）` } };
   }
@@ -6421,7 +6445,7 @@ const SYNC_KEYS = [
   'trade-journal', 'exdiv-hist', 'auto-stocks', 'backtest-result',
   'capital', 'max-accept-loss', 'finmind-token',
   'tg-token', 'tg-chatid', 'tg-enabled', 'tg-sig', 'tg-event', 'tg-focus',
-  'bull-threshold', 'bear-threshold', 'refresh-interval', 'timeframe', 'ohlcv-src', 'universe-mode', 'scan-stats', 'inst-days', 'inst-nodata', 'fin-basis', 'pe-days', 'ai-signals-b', 'fam-daily', 'fam-daily-res',
+  'bull-threshold', 'bear-threshold', 'refresh-interval', 'timeframe', 'ohlcv-src', 'universe-mode', 'scan-stats', 'inst-days', 'inst-nodata', 'fin-basis', 'pe-days', 'ai-signals-b', 'gate-res', 'fam-daily', 'fam-daily-res',
   'notif-bull-thr', 'notif-bear-thr', 'signal-master',
   // 近期新增的設定與學習鍵 —— 匯出／匯入與換裝置都要帶到
   'edge-gate', 'signal-volume', 'host-mode', 'tg-inbound',
@@ -13237,7 +13261,7 @@ function learnLoopReport() {
   } catch {}
   // ④b 推薦門檻實證
   try {
-    const G = gateEffectiveness(); const judged = G.gates.filter(g => g.verdict !== 'acc');
+    const G = gateEffectiveness(); const judged = G.gates.filter(g => g.verdict !== 'acc' && g.verdict !== 'sys');
     const loose = judged.filter(g => g.verdict === 'loose').map(g => g.name);
     add('gates', '推薦門檻實證（被擋掉的股票之後表現）', judged.length ? (loose.length ? 'warn' : 'on') : 'acc', `${G.rows} 股日`,
       judged.length ? `已判定 ${judged.length} 道：有效 ${judged.filter(g => g.verdict === 'good').length}、可能多餘 ${loose.length}${loose.length ? `（${loose.join('、')}）` : ''}` : `每道需 ${GATE_MIN_N} 筆樣本才判定`, '只報告，放寬由人決定');

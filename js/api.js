@@ -1939,11 +1939,14 @@ async function fetchFullFinancials(stockId) {
       const hist = JSON.parse(localStorage.getItem('fin-hist') || '{}');
       const arr = hist[stockId] = hist[stockId] || [];
       const i = arr.findIndex(x => x.period === period);
-      const rec = { period, revenue: out.revenue, netInc: out.netInc, eps: out.eps,
-                    grossMargin: out.grossMargin, opMargin: out.opMargin, netMargin: out.netMargin, roe: out.roe };
+      let basis = null; try { basis = JSON.parse(localStorage.getItem('fin-basis') || 'null'); } catch {}
+      const rec = { period, revenue: out.revenue, gross: out.gross ?? null, netInc: out.netInc, eps: out.eps,
+                    grossMargin: out.grossMargin != null ? +out.grossMargin.toFixed(2) : null, opMargin: out.opMargin,
+                    netMargin: out.netMargin != null ? +out.netMargin.toFixed(2) : null, roe: out.roe,
+                    cum: basis?.q === 1 ? null : (basis?.cumulative ?? true), src: 'official' };
       if (i >= 0) arr[i] = rec; else arr.push(rec);
       arr.sort((a, b) => a.period.localeCompare(b.period));
-      hist[stockId] = arr.slice(-12); // 最多 3 年
+      hist[stockId] = arr.slice(-8);  // 與掃描一致：最多 8 季
       localStorage.setItem('fin-hist', JSON.stringify(hist));
       out.history = hist[stockId];
     } catch {}
