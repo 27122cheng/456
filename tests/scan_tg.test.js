@@ -20,7 +20,9 @@
   localStorage.setItem('my-holdings', JSON.stringify([{ id: '1106', name: 'A6', entry: 100, stop: 95, addedAt: '2026-10-01', kind: 'long' }]));
   localStorage.setItem('universe-mode', 'wide');
   const day = {}; for (let i = 0; i < 5; i++) day[String(3300 + i)] = { open: 49.5, high: 50.5, low: 49, close: 50, volume: (10 - i) * 1e6, name: 'L' + i };
-  const origDay = fetchTWDayAll, origInfo = fetchCompanyInfo, origOHLCV = fetchStockOHLCV, origTh = histThrottleStatus;
+  const origDay = fetchTWDayAll, origInfo = fetchCompanyInfo, origOHLCV = fetchStockOHLCV, origTh = histThrottleStatus, origLive = liveWindowTW;
+  // 固定在非盤中：盤中掃描後會用即時報價備援抓分鐘線，會讓「這輪抓了哪些股票」的計數跟著時鐘變
+  liveWindowTW = () => null;
   fetchTWDayAll = async () => day; fetchCompanyInfo = async () => null;
   const calls = [];
   let failIds = new Set();
@@ -49,7 +51,7 @@
   T('new leader with no data not listed', !allStocks.some(s => s.id === '3399'));
   T('skipped counted', scanStats().skipped >= 1, scanStats());
   T('freshness line shows last scan duration', /上輪 \d+ 分/.test(dataFreshnessHTML()));
-  fetchTWDayAll = origDay; fetchCompanyInfo = origInfo; fetchStockOHLCV = origOHLCV; histThrottleStatus = origTh;
+  fetchTWDayAll = origDay; fetchCompanyInfo = origInfo; fetchStockOHLCV = origOHLCV; histThrottleStatus = origTh; liveWindowTW = origLive;
 
   // 3) action block
   const origCE = computeEntrySignals, origHE = checkHoldingExit, origDP = computeDayTradePicks;
