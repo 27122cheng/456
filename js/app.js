@@ -4641,7 +4641,7 @@ function renderResearchSummary(s) {
         <div class="sig-grade" style="color:${col};border-color:${col};background:${col}1f"><b>${v?.score ?? '--'}</b><small>研判</small></div>
         <div>
           <div style="font-size:0.95rem;font-weight:800;color:${col}">${v?.signal || '--'}　<span style="font-size:0.74rem;font-weight:600;color:var(--text2)">${m?.stance || ''}</span></div>
-          <div style="font-size:0.7rem;color:var(--text3);margin-top:2px">一致性 ${m ? (m.agr * 100).toFixed(0) : '--'}%・信心 ${m ? (m.conf * 100).toFixed(0) : '--'}%・${s.sector || '—'}</div>
+          <div style="font-size:0.7rem;color:var(--text3);margin-top:2px">一致性 ${m ? (m.agr * 100).toFixed(0) : '--'}%・信心 ${m ? Math.round(m.conf) : '--'}%・${s.sector || '—'}</div>
         </div>
         <div class="sig-act" style="color:${verdictC}">${verdictTxt}</div>
       </div>
@@ -5290,7 +5290,7 @@ async function renderAnalysisPanels(s, inst) {
 
   // ── Render AI 綜合分析（等基本面與市場面就緒；其一失敗用中性預設值，不讓面板卡死）──
   const [fundRes, mktRes] = await Promise.all([fundP.catch(() => null), mktP.catch(() => null)]);
-  const { peN = 15, divYield = 0.03, yieldPct = '3.00' } = fundRes || {};
+  const { peN = null, divYield = null, yieldPct = null } = fundRes || {};   // 拿不到就是無資料，不用假值頂替
   const { rs = '0.0', rsN = 0 } = mktRes || {};
   if (currentStockId !== s.id) return; // 使用者已切換到別檔，不要蓋掉新頁面
   const macdBull = a.macd?.macd > a.macd?.signal;
@@ -5299,8 +5299,8 @@ async function renderAnalysisPanels(s, inst) {
     { txt:`MACD ${macdBull?'金叉':'死叉'}`, cls: macdBull?'bull':'bear' },
     { txt:`ADX ${a.adx?.toFixed(0)} ${a.adx>25?'趨勢確立':'震盪'}`, cls: a.adx>25?'bull':'neutral' },
     { txt:`評分 ${a.score}/100`, cls: a.score>=65?'bull':a.score<=40?'bear':'neutral' },
-    { txt:`P/E ${peN.toFixed(1)}x ${peN<15?'低估值':peN>25?'偏貴':'合理'}`, cls: peN<15?'bull':peN>25?'bear':'neutral' },
-    { txt:`殖利率 ${yieldPct}%`, cls: divYield>0.05?'bull':divYield>0.03?'neutral':'neutral' },
+    peN != null ? { txt:`P/E ${peN.toFixed(1)}x ${peN<15?'低估值':peN>25?'偏貴':'合理'}`, cls: peN<15?'bull':peN>25?'bear':'neutral' } : { txt:'P/E 無資料（虧損或來源未取得）', cls:'neutral' },
+    yieldPct != null ? { txt:`殖利率 ${yieldPct}%`, cls: divYield>0.05?'bull':'neutral' } : { txt:'殖利率 無資料', cls:'neutral' },
     (() => {
       // 只用真實法人數據判多空：有累積歷史用累積、否則用今日、都沒有標中性
       const realFlow = realDays ? instHist.reduce((sum, r) => sum + r.f + r.i + r.dl, 0) : (inst ? inst.total : null);
@@ -5333,7 +5333,7 @@ async function renderAnalysisPanels(s, inst) {
   parts.push(`${s.id} ${s.name||''} 目前研判為「${m.stance}」。`);
   parts.push(`技術面評分 ${a.score}/100，RSI ${a.rsi?.toFixed(1)}、MACD ${macdBull?'金叉':'死叉'}、ADX ${a.adx?.toFixed(0)}（${a.adx>=30?'趨勢強':a.adx<20?'盤整':'趨勢成形'}），20 日${m.ret20>=0?'上漲':'下跌'} ${Math.abs(m.ret20).toFixed(1)}%。`);
   if (m.oi) parts.push(`籌碼：融資餘額${m.oi.dFin>=0?'增':'減'} ${Math.abs(m.oi.dFin).toLocaleString()} 張、融券${m.oi.dShort>=0?'增':'減'} ${Math.abs(m.oi.dShort).toLocaleString()} 張，券資比 ${m.oi.shortFinRatio.toFixed(0)}%。`);
-  parts.push(`估值 P/E ${peN.toFixed(1)}x、殖利率 ${yieldPct}%，相對大盤${rsN>=0?'強 +':'弱 '}${rs}%。`);
+  parts.push(`估值 ${peN != null ? `P/E ${peN.toFixed(1)}x` : 'P/E 無資料'}、${yieldPct != null ? `殖利率 ${yieldPct}%` : '殖利率 無資料'}，相對大盤${rsN>=0?'強 +':'弱 '}${rs}%。`);
   if (s.rev?.yoy != null) parts.push(`基本面月營收年增 ${s.rev.yoy >= 0 ? '+' : ''}${s.rev.yoy.toFixed(1)}%${s._fin?.netMargin != null ? `、淨利率 ${s._fin.netMargin.toFixed(1)}%` : ''}。`);
   parts.push(`關鍵價位：壓力 ${m.res}、支撐 ${m.sup}，20 日區間 ${m.lo20}~${m.hi20}，日均波動 ${m.atrPct.toFixed(1)}%。`);
   parts.push(`趨勢結構為「${m.horizon}」（${m.horizonDays}）。`);
@@ -13953,7 +13953,7 @@ function stockViewText(s) {
   const chg = a.prevClose ? (a.price - a.prevClose) / a.prevClose * 100 : null;
   const L = [];
   L.push(`📊 ${s.name}(${s.id})　現價 ${a.price.toFixed(2)}${chg != null ? `（${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%）` : ''}${s._quoteTime ? `　${s._quoteTime.slice(0, 5)}` : ''}${s._staleDays >= STALE_LIMIT ? '　⚠ 資料過期' : ''}`);
-  L.push(`研判：${v?.signal || '--'}／${m?.stance || '--'}（強度 ${m ? (m.dir >= 0 ? '+' : '') + m.dir.toFixed(1) : '--'}、一致性 ${m ? (m.agr * 100).toFixed(0) : '--'}%、信心 ${m ? (m.conf * 100).toFixed(0) : '--'}%）`);
+  L.push(`研判：${v?.signal || '--'}／${m?.stance || '--'}（強度 ${m ? (m.dir >= 0 ? '+' : '') + m.dir.toFixed(1) : '--'}、一致性 ${m ? (m.agr * 100).toFixed(0) : '--'}%、信心 ${m ? Math.round(m.conf) : '--'}%）`);
   L.push(`數據：${dataLine(s)}`);
   if (m?.bull?.length) L.push(`多方：${m.bull.slice(0, 3).map(x => x.split('（')[0]).join('・')}`);
   if (m?.bear?.length) L.push(`空方：${m.bear.slice(0, 2).map(x => x.split('（')[0]).join('・')}`);

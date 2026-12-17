@@ -114,5 +114,6 @@
 - **證據家族日評清理**：已離開掃描清單且超過 8 個交易日的列直接結案，不再永遠掛著占空間。
 
 ## 13. 測試框架（Node，無相依）
+**真實瀏覽器檢查**：`bash tests/browser.sh` 以本機靜態伺服器＋Chromium 載入網站，攔截自家代理的 Yahoo 日 K 請求回傳產生的價格序列，完整掃描後逐頁切換（桌機與 iPhone 視窗），任何未捕捉錯誤或 console.error 即失敗。單元測試抓不到的畫面層錯誤（例如個股頁面板在無本益比時拋錯）靠這支抓。
 **已收進倉庫**：`bash tests/run_all.sh` 會先 `node --check` 三支 JS，再逐一跑 `tests/*.test.js`（`tests/run_ob.cjs` 為框架；package.json 是 ES module，所以框架用 .cjs）。新增測試就在 `tests/` 放一個 `xxx.test.js`。`.vercelignore` 排除 tests/ 與 docs/，不會部署出去。
 建立 `run_ob.js`：以 Proxy 模擬 `localStorage`（`Object.keys` 需回傳已存鍵）、`document.getElementById` 回傳空元素、`fetch` 拒絕、`setInterval` 無作用；讀取三支 JS 與測試檔串成一個字串 `eval`，提供 `T(name, cond)`／`done(label)`／`synthBars()`／`mkStock()`。測試以 `inner_*.js` 分主題（冒煙、進場門檻、歷史抓取、訊號卡、持倉卡、準確度、實驗室、策略庫、風控、調參）。
