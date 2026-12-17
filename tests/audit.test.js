@@ -56,6 +56,22 @@
   famDailyTrack();
   const lg = famDailyLog();
   T('orphan row resolved and trimmed', !lg.some(d => d.date === old), lg.map(d => d.date));
+  // 5) 實際瀏覽器跑出來的兩個錯誤
+  allStocks = [];
+  for (let i = 0; i < 8; i++) allStocks.push(mkStock(String(4100 + i), 'V' + i, 'PCB', synthBars(150, { drift: 0.3, vol: 1, seed: 1200 + i, volume: 3000000 }), { foreign: 800 }));
+  const sv = allStocks[0]; sv._fd = null;
+  const vt = stockViewText(sv);
+  const cm = vt.match(/信心 (\d+)%/);
+  T('Telegram stock view confidence is 0~100', !cm || +cm[1] <= 100, cm && cm[0]);
+  const rb = { innerHTML: '' }; const og = document.getElementById; document.getElementById = id => id === 'research-body' ? rb : og(id);
+  renderResearchSummary(sv);
+  const rc = rb.innerHTML.match(/信心 (\d+)%/);
+  T('stock page confidence is 0~100', !!rc && +rc[1] <= 100, rc && rc[0]);
+  document.getElementById = og;
+  currentStockId = sv.id;
+  let panelErr = null;
+  try { await renderAnalysisPanels(sv, null); } catch (e) { panelErr = String(e && e.message || e); }
+  T('stock analysis panels do not crash without P/E', panelErr === null, panelErr);
   localStorage.clear();
   done('全站體檢修正');
   process.exit(process.exitCode || 0);
