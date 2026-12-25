@@ -373,8 +373,8 @@ function detectOrderBlocks(ohlcv, opts = {}) {
 // ── 成交量分佈（Volume Profile）────────────────────────────────────────────
 // 一般成交量圖是「按時間」，這裡是「按價格」：哪個價位真正換手最多。
 // POC（最大量價位）具磁吸效果；價值區（70% 成交量）之上／之下是常見的偏多／偏空判準。
-function volumeProfile(ohlcv, lookback = 60, bins = 24) {
-  if (!ohlcv || ohlcv.length < 20) return null;
+function volumeProfile(ohlcv, lookback = 60, bins = 24, minBars = 20) {
+  if (!ohlcv || ohlcv.length < minBars) return null;
   const win = ohlcv.slice(-lookback);
   const hi = Math.max(...win.map(b => b.high));
   const lo = Math.min(...win.map(b => b.low));
@@ -399,15 +399,127 @@ function volumeProfile(ohlcv, lookback = 60, bins = 24) {
     if (nz >= na) { z++; acc += vol[z]; } else { a--; acc += vol[a]; }
   }
   const price = win[win.length - 1].close;
-  const val = +(lo + step * a).toFixed(4);
-  const vah = +(lo + step * (z + 1)).toFixed(4);
-  const pocPrice = +(lo + step * (poc + 0.5)).toFixed(4);
+  // 台股價格最多兩位小數：價位一律取到 0.01（先前四位小數會顯示成「POC 245.4383」）
+  const val = +(lo + step * a).toFixed(2);
+  const vah = +(lo + step * (z + 1)).toFixed(2);
+  const pocPrice = +(lo + step * (poc + 0.5)).toFixed(2);
   return {
     poc: pocPrice, vah, val,
     position: price > vah ? 'above' : price < val ? 'below' : 'inside',
     pocDist: +((price - pocPrice) / price * 100).toFixed(2),
     coverage: +(acc / total * 100).toFixed(0),
+    _bins: { lo, step, vol, pocIdx: poc, vaLo: a, vaHi: z, total },
   };
+}
+
+// ── 量價分佈型態研究（Volume / Market Profile）───────────────────────────────
+// 依「價格」統計成交量（日 K 的量平均攤在當日高低區間）。日 K 是近似：
+// 真正的 Market Profile 用盤中逐筆／TPO；這裡用 60 日日 K 看「多日」結構，盤中結構另用 5 分 K（當沖用）。
+//   ① 分布形態：D 形（平衡）、P 形（成交集中上方）、b 形（成交集中下方）、細長（單邊趨勢）、雙重分布
+//   ② 價格運動：POC 遷移（價值區往哪裡搬）
+//   ③ 關鍵價位：POC、價值區 VAH/VAL、低成交量節點 LVN（價格會快速穿越）、高成交量節點 HVN
+//   ④ 留下的痕跡：裸 POC（未被回測的週 POC，具磁吸力）、平頂／平底（拍賣未完成，常被再測）、尾部（長影線＝拒絕價）
+function profileStudy(ohlcv, lookback = 60, bins = 24) {
+  const vp = volumeProfile(ohlcv, lookback, bins);
+  if (!vp?._bins) return null;
+  const { lo, step, vol, pocIdx, vaLo, vaHi, total } = vp._bins;
+  const N = vol.length;
+  const price = ohlcv[ohlcv.length - 1].close;
+  const mid = k => +(lo + step * (k + 0.5)).toFixed(2);
+  const maxV = vol[pocIdx];
+  // ③ HVN／LVN：先平滑（3 桶移動平均）再找峰谷，避免單桶雜訊
+  const sm = vol.map((v, k) => (vol[k - 1] ?? v) * 0.25 + v * 0.5 + (vol[k + 1] ?? v) * 0.25);
+  const peaks = [], valleys = [];
+  for (let k = 0; k < N; k++) {
+    const l = k > 0 ? sm[k - 1] : -Infinity, r = k < N - 1 ? sm[k + 1] : -Infinity;
+    if (sm[k] >= l && sm[k] >= r && sm[k] >= maxV * 0.45 && !(peaks.length && peaks[peaks.length - 1] === k - 1)) peaks.push(k);
+  }
+  for (let k = 2; k < N - 2; k++) {
+    if (!(sm[k] <= sm[k - 1] && sm[k] <= sm[k + 1])) continue;
+    const leftPeak = Math.max(...sm.slice(0, k)), rightPeak = Math.max(...sm.slice(k + 1));
+    if (sm[k] <= Math.min(leftPeak, rightPeak) * 0.5) valleys.push(k);
+  }
+  const lvn = valleys.map(mid);
+  const hvn = peaks.map(mid);
+  const lvnAbove = lvn.filter(v => v > price * 1.003).sort((a, b) => a - b)[0] ?? null;
+  const lvnBelow = lvn.filter(v => v < price * 0.997).sort((a, b) => b - a)[0] ?? null;
+  // ① 分布形態
+  const upperShare = vol.slice(Math.ceil(N / 2)).reduce((a, c) => a + c, 0) / total;
+  const pocPos = (pocIdx + 0.5) / N;               // 0＝區間底、1＝區間頂
+  const mean = total / N;
+  const flatness = maxV / mean;                    // 越小越「細長平均」
+  let shape = 'D', shapeTxt = '';
+  const sepPeaks = peaks.length >= 2 ? peaks.filter(p => p !== pocIdx).map(p => ({ p, gap: Math.abs(p - pocIdx) })).sort((a, b) => b.gap - a.gap)[0] : null;
+  const deepValley = sepPeaks && valleys.some(v => v > Math.min(pocIdx, sepPeaks.p) && v < Math.max(pocIdx, sepPeaks.p));
+  if (sepPeaks && sepPeaks.gap >= Math.round(N / 4) && deepValley && sm[sepPeaks.p] >= maxV * 0.55) {
+    shape = 'double';
+    const sep = valleys.find(v => v > Math.min(pocIdx, sepPeaks.p) && v < Math.max(pocIdx, sepPeaks.p));
+    shapeTxt = `雙重分布：上下兩個成交密集區，中間 ${mid(sep)} 附近是低量斷層（價格在此快速穿越）`;
+    vp.sepLvn = mid(sep);
+  } else if (flatness < 1.6 && (() => { const w = ohlcv.slice(-lookback); const span = Math.max(...w.map(b => b.high)) - Math.min(...w.map(b => b.low)); return span > 0 && Math.abs(w[w.length - 1].close - w[0].open) / span >= 0.7; })()) { shape = 'thin'; shapeTxt = '細長分布：成交平均攤在整段價格上，屬單邊趨勢走勢（沒有充分換手的平衡區）'; }
+  else if (pocPos >= 0.62 && upperShare >= 0.58) { shape = 'P'; shapeTxt = 'P 形：成交集中在區間上方 — 買方在高檔被接受，但上方密集區也是短線壓力'; }
+  else if (pocPos <= 0.38 && upperShare <= 0.42) { shape = 'b'; shapeTxt = 'b 形：成交集中在區間下方 — 多頭撤退後在低檔換手，壓力在上方'; }
+  else shapeTxt = 'D 形：成交集中在中段 — 多空平衡的盤整區，等價格離開價值區再表態';
+  // ② POC 遷移：近 20 日 vs 前 20 日（各自算 POC）
+  let pocMig = null;
+  if (ohlcv.length >= 45) {
+    const a1 = volumeProfile(ohlcv.slice(-20), 20, bins), a0 = volumeProfile(ohlcv.slice(-40, -20), 20, bins);
+    if (a1 && a0) {
+      const pct = (a1.poc - a0.poc) / a0.poc * 100;
+      pocMig = { from: +a0.poc.toFixed(2), to: +a1.poc.toFixed(2), pct: +pct.toFixed(1), dir: pct >= 2 ? 1 : pct <= -2 ? -1 : 0 };
+    }
+  }
+  // ④a 裸 POC：最近 12 個完整週，各週 POC 之後從未被任何一根 K 觸及
+  const weeks = [];
+  { let cur = null, key = null;
+    for (const b of ohlcv) {
+      const d = new Date(String(b.time).slice(0, 10) + 'T00:00:00Z'); if (isNaN(d)) continue;
+      const mon = new Date(d.getTime() - ((d.getUTCDay() + 6) % 7) * 86400000).toISOString().slice(0, 10);
+      if (mon !== key) { if (cur) weeks.push(cur); key = mon; cur = { key: mon, bars: [] }; }
+      cur.bars.push(b);
+    }
+    if (cur) weeks.push(cur); }
+  const naked = [];
+  const done = weeks.slice(0, -1).slice(-12);
+  for (const w of done) {
+    if (w.bars.length < 2) continue;
+    const wp = volumeProfile(w.bars, w.bars.length, 12, 2); if (!wp) continue;
+    const after = ohlcv.slice(ohlcv.indexOf(w.bars[w.bars.length - 1]) + 1);
+    if (after.length && !after.some(b => b.low <= wp.poc && b.high >= wp.poc)) naked.push({ price: +wp.poc.toFixed(2), week: w.key });
+  }
+  const nakedAbove = naked.filter(x => x.price > price).sort((a, b) => a.price - b.price)[0] ?? null;
+  const nakedBelow = naked.filter(x => x.price < price).sort((a, b) => b.price - a.price)[0] ?? null;
+  // ④b 平頂／平底：近 20 日最高（低）點有 ≥2 根 K 幾乎同價且沒有上（下）影線
+  const r20 = ohlcv.slice(-20);
+  const hi20 = Math.max(...r20.map(b => b.high)), lo20 = Math.min(...r20.map(b => b.low));
+  const atr = (() => { const t = r20.map(b => b.high - b.low); return t.reduce((a, c) => a + c, 0) / t.length; })();
+  const tol = Math.max(price * 0.003, atr * 0.15);
+  const topBars = r20.filter(b => hi20 - b.high <= tol);
+  const botBars = r20.filter(b => b.low - lo20 <= tol);
+  const smallUpper = b => (b.high - Math.max(b.open, b.close)) <= (b.high - b.low) * 0.2;
+  const smallLower = b => (Math.min(b.open, b.close) - b.low) <= (b.high - b.low) * 0.2;
+  const poorHigh = topBars.length >= 2 && topBars.filter(smallUpper).length >= 2 && hi20 > price ? { price: +hi20.toFixed(2), n: topBars.length } : null;
+  const poorLow = botBars.length >= 2 && botBars.filter(smallLower).length >= 2 && lo20 < price ? { price: +lo20.toFixed(2), n: botBars.length } : null;
+  // ④c 尾部：近 5 根有長下（上）影線、振幅夠大、而且就在近 20 日低（高）點附近
+  let tail = null;
+  for (const b of ohlcv.slice(-5).reverse()) {
+    const rng = b.high - b.low; if (!(rng > 0) || rng < atr * 1.1) continue;
+    const lw = Math.min(b.open, b.close) - b.low, uw = b.high - Math.max(b.open, b.close);
+    if (lw >= rng * 0.5 && b.low <= lo20 * 1.015) { tail = { type: 'buy', price: +b.low.toFixed(2), time: b.time }; break; }
+    if (uw >= rng * 0.5 && b.high >= hi20 * 0.985) { tail = { type: 'sell', price: +b.high.toFixed(2), time: b.time }; break; }
+  }
+  const binsOut = vol.map((v, k) => ({ lo: +(lo + step * k).toFixed(2), hi: +(lo + step * (k + 1)).toFixed(2), v, poc: k === pocIdx, va: k >= vaLo && k <= vaHi, lvn: valleys.includes(k), hvn: peaks.includes(k) }));
+  const r2 = v => v == null ? v : +(+v).toFixed(2);
+  return { poc: r2(vp.poc), vah: r2(vp.vah), val: r2(vp.val), position: vp.position, pocDist: vp.pocDist, coverage: vp.coverage,
+           shape, shapeTxt, sepLvn: vp.sepLvn ?? null, pocMig, lvn, hvn, lvnAbove, lvnBelow,
+           naked, nakedAbove, nakedBelow, poorHigh, poorLow, tail, bins: binsOut };
+}
+
+// 盤中（5 分 K）的單日價值區：當沖用「昨天的價值區」判斷今天開盤的位置
+function intradayValueArea(bars) {
+  if (!bars || bars.length < 12) return null;
+  const vp = volumeProfile(bars, bars.length, 20, 12);
+  return vp ? { poc: +vp.poc.toFixed(2), vah: +vp.vah.toFixed(2), val: +vp.val.toFixed(2) } : null;
 }
 
 // ── ZigZag 擺動點（ATR 自適應門檻）────────────────────────────────────────
@@ -988,6 +1100,7 @@ function calculateScore(ohlcv) {
   const trend = classifyTrend(ohlcv);
   const ob = detectOrderBlocks(ohlcv);
   const vp = volumeProfile(ohlcv);
+  const prof = (() => { try { return profileStudy(ohlcv); } catch { return null; } })();
   const maStruct = maStructure(closes[closes.length - 1], ema20, ema50, ema200, ema20arr);
   const brk = detectBreakout(ohlcv);
 
@@ -1108,7 +1221,7 @@ function calculateScore(ohlcv) {
 
   return { score, signal, reasons, ema20, ema50, ema200, rsi, macd, adx, volMA, boll, stoch,
            diverg, squeeze, structure, candles, rsiDiv, pattern, fib, risk, vpRegime,
-           vForce, pctile, paCtx, gaps, falseBreak, trend, maStruct, brk, ob, vp, price, prevClose, lastVol };
+           vForce, pctile, paCtx, gaps, falseBreak, trend, maStruct, brk, ob, vp, prof, price, prevClose, lastVol };
 }
 
 // ── Trading Setup ─────────────────────────────────────────────────────────
