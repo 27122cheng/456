@@ -124,6 +124,11 @@
 - **儲存空間保護**：`guardStorage()` 包住 `Storage.prototype.setItem`，非快取鍵寫入失敗時先淘汰快取再重試，仍失敗記系統事件；資料更新度列顯示 `storageUsage()`（總量／學習與設定／快取）。
 - **證據家族日評清理**：已離開掃描清單且超過 8 個交易日的列直接結案，不再永遠掛著占空間。
 
+## 12d. 使用條件體檢與缺資料中性計分
+- `setupCheck()`／`setupCheckHTML()`／`renderSetupCheck()`：設定頁最上方逐項檢查訊號主機、主機模式、主機中斷紀錄、Telegram 推播（`sendTelegram` 每次寫 `tg-last` 記錄成敗）、指令接收、資金與單筆可接受虧損、掃描（`scan-stats`）、過期資料、來源健檢、FinMind、訊號模式、實驗室、自動更新、儲存空間；每項 ok／warn／bad／info 並寫出修法。`bad` 項目（例如沒填資金、Telegram 最近一次傳送失敗）放在今日待辦最前面。開啟設定頁與每輪掃描後更新。
+- **缺資料＝中性**（`entryQuality`）：籌碼因子在完全沒有法人歷史（<2 筆）、無外資持股與大戶趨勢、今天也沒有賣超時給 5/15 中性分；今天外資＋投信買超 ≥ 成交量 5% 給 3 分；有歷史但沒買盤仍是 0。基本面因子依「有資料的項目」滿分換算（營收 5、獲利 4、本益比 4 或 3、EPS 趨勢 3、負債比 2），不再把缺項當 0 分。三支柱的籌碼支柱也接受「今天外資＋投信買超 ≥ 5% 成交量」。修正前在模擬盤中籌碼因子 27/27 檔都是 0 分，A 級幾乎不可能出現。
+- `tests/e2e.test.js`：模擬 35 個交易日，確認推薦 → A 實單與 B 對照組 → 結算（含 MFE／MAE、止損原因）→ 日評、門檻實證、預測紀錄 → 學習迴路（家族、門檻、到達率、支撐壓力）→ 回饋到下一次計畫，全程無例外。
+
 ## 12c. 安全
 - **代理（api/proxy.js）**：網址必須是字串且符合白名單；轉址改 `redirect: 'manual'`，只跟隨目的地仍在白名單內的轉址（最多 3 次，Google News 連結會轉址到任意網站）；回應一律 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`，上游若是 HTML／JS／SVG 一律降為 text/plain（避免外部網頁以本站網域執行、讀走 localStorage 的金鑰）；帶 Origin 的請求只接受本站與 localhost（避免他站借用代理打 Yahoo、把共用 IP 打到限流）。`tests/proxy.test.mjs` 涵蓋。
 - **外部文字**：新聞標題、來源在 `fetchNewsRSS` 進站時以 `cleanText()` 把 `< > " ' \` & 換成全形，連結以 `cleanLink()` 只收 https 且不含引號等字元（舊快取讀取時也消毒）。

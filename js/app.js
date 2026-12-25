@@ -528,6 +528,7 @@ async function runScan() {
   after('我的持倉', () => { updateTrailingStops(); renderHoldings(); });
   after('實倉跟單表', renderOrderSheet);
   after('證據家族日評', famDailyTrack);
+  after('使用條件體檢', renderSetupCheck);
   after('法人缺漏日補齊', () => { setTimeout(() => { backfillInstHist().then(n => { if (n) { try { renderEntrySignals(); } catch {} } }).catch(() => {}); }, 3000); });
   after('本益比歷史補齊', () => { setTimeout(() => { backfillPeHist().catch(() => {}); }, 6000); });
   after('財報去年同期補齊', () => { setTimeout(() => { const ids = [...new Set([...getHoldings().map(h => h.id), ...(computeEntrySignals({ includeWatch: true }) || []).slice(0, 12).map(pk => pk.s.id)])]; backfillFinHistFinMind(ids).catch(() => {}); }, 9000); });
@@ -552,9 +553,76 @@ async function runScan() {
 // ── Dashboard Rendering ────────────────────────────────────────────────────
 
 // ── 今日待辦：把「今天該做的事」從各處彙整成一張清單（持倉動作、可進場、當沖、事件、系統狀態）──
+// ── 使用條件體檢 ─────────────────────────────────────────────────────────
+// 網站能不能正常替你交易，取決於幾個「你這邊」的條件：主機有沒有開、Telegram 設好沒、資金填了沒……
+// 先前這些都要出事才知道（例如推播沒動靜、張數一直顯示「填資金後計算」）。這裡逐項檢查並寫出怎麼修。
+function setupCheck() {
+  const rows = [];
+  const add = (k, level, name, state, fix) => rows.push({ k, level, name, state, fix });   // level: ok / warn / bad / info
+  const ago = ms => { const m = Math.round((Date.now() - ms) / 60000); return m < 60 ? `${m} 分鐘前` : m < 1440 ? `${Math.round(m / 60)} 小時前` : `${Math.round(m / 1440)} 天前`; };
+  // 主機
+  const master = (() => { try { return isSignalMaster(); } catch { return true; } })();
+  add('master', master ? 'ok' : 'warn', '訊號主機', master ? '這台裝置負責推播與讀取 Telegram 指令' : '這台不是訊號主機（不推播、不讀指令）', master ? null : '只在要當主機的那台電腦開啟「訊號主機」；手機與其他裝置保持關閉，避免重複推播');
+  const hm = (() => { try { return hostModeOn(); } catch { return false; } })();
+  add('host', hm ? 'ok' : 'warn', '主機模式（防休眠）', hm ? '已開啟' : '未開啟', hm ? null : '主機電腦請在設定頁開啟「主機模式」，並在 Chrome 設定 → 效能 → 記憶體節省 把本網站加入例外');
+  const gaps = (() => { try { return hostGaps().filter(g => Date.now() - new Date(g.at).getTime() < 7 * 86400000); } catch { return []; } })();
+  if (gaps.length) add('gaps', gaps.some(g => g.mins >= 120) ? 'warn' : 'info', '主機中斷紀錄（7 天內）', `${gaps.length} 次，最長 ${Math.max(...gaps.map(g => g.mins))} 分鐘`, '中斷期間不會推播也不會學習；電腦請設定「不睡眠」，分頁不要關');
+  // Telegram
+  let creds = { token: '', chatId: '', enabled: false }; try { creds = tgCreds(); } catch {}
+  if (!creds.token || !creds.chatId) add('tg', 'warn', 'Telegram 推播', '未設定 Bot Token 或 Chat ID', '設定頁填入 Bot Token（@BotFather 取得）與 Chat ID，按「測試」確認收得到');
+  else if (!creds.enabled) add('tg', 'warn', 'Telegram 推播', '已設定但未開啟', '設定頁開啟 Telegram 推播開關並儲存');
+  else {
+    let last = null; try { last = JSON.parse(localStorage.getItem('tg-last') || 'null'); } catch {}
+    if (last && !last.ok) add('tg', 'bad', 'Telegram 推播', `最近一次傳送失敗（${ago(last.at)}）：${last.err}`, '確認 Bot Token 正確、Chat ID 是你和機器人的聊天室，並先對機器人按過 /start');
+    else add('tg', 'ok', 'Telegram 推播', last ? `正常（最近一次成功：${ago(last.at)}）` : '已開啟（尚無傳送紀錄，可按「測試」）', null);
+  }
+  try {
+    const it = tgInboundStatusTxt();
+    const bad = /錯誤|已關閉|非訊號主機|其他聊天室/.test(it);
+    if (!creds.token || !creds.chatId) add('tgin', 'info', 'Telegram 指令接收', '需先設定 Telegram', null);
+    else add('tgin', bad ? 'warn' : /尚未讀取過/.test(it) ? 'info' : 'ok', 'Telegram 指令接收', it.replace(/^Telegram 指令：/, ''), bad ? '設定頁開啟「Telegram 指令」；Chat ID 要和你傳訊息的聊天室相同' : null);
+  } catch {}
+  // 下單計算
+  const cap = +(localStorage.getItem('capital') || 0), mal = +(localStorage.getItem('max-accept-loss') || 0);
+  add('capital', cap > 0 && mal > 0 ? 'ok' : 'bad', '資金與單筆可接受虧損', cap > 0 && mal > 0 ? `資金 ${(cap / 10000).toFixed(0)} 萬・單筆最多虧 ${mal}%` : '未填寫 — 推薦單無法算出要買幾張', '設定頁填入總資金與單筆可接受虧損（建議 1~2%），跟單表與推播才會給張數');
+  // 資料
+  let ss = null; try { ss = scanStats(); } catch {}
+  if (!ss) add('scan', 'warn', '掃描', '尚未完成過掃描', '開著網站等第一輪掃描完成（約 1~5 分鐘）');
+  else {
+    const bad = ss.total ? (ss.failed + ss.skipped) / ss.total : 0;
+    add('scan', Date.now() - ss.at > 6 * 3600000 ? 'warn' : bad > 0.2 ? 'warn' : 'ok', '掃描', `${ago(ss.at)}・${ss.total} 檔・${Math.floor(ss.durSec / 60)} 分 ${ss.durSec % 60} 秒${ss.failed ? `・抓不到 ${ss.failed}` : ''}${ss.carried ? `・沿用舊資料 ${ss.carried}` : ''}`, Date.now() - ss.at > 6 * 3600000 ? '超過 6 小時沒有掃描：主機可能睡眠或分頁被關' : bad > 0.2 ? '抓不到的比例偏高：到設定頁「資料來源健檢」看哪個來源失效，或填 FinMind token 增加備援' : null);
+  }
+  try { const stale = allStocks.filter(s => s._staleDays >= STALE_LIMIT).length; if (stale) add('stale', 'warn', '過期資料', `${stale} 檔資料落後 ≥3 個交易日（不會被推薦）`, '系統每 10 分鐘自動重抓；長期過期多半是來源限流'); } catch {}
+  const a = (() => { try { return getSourceAudit(); } catch { return null; } })();
+  add('audit', !a ? 'info' : a.bad?.length ? 'warn' : 'ok', '資料來源健檢', a ? `${a.date}・${a.okCount}/${a.total} 條正常${a.bad?.length ? `・無資料：${a.bad.join('、')}` : ''}` : '尚未健檢（掃描後自動執行）', a?.bad?.length ? '有來源失效時已自動改用其他來源；若日 K 類全部失效，請填 FinMind token' : null);
+  add('finmind', finmindToken() ? 'ok' : 'info', 'FinMind token（選填）', finmindToken() ? '已設定' : '未設定', finmindToken() ? null : '免費註冊可多一條不受限流影響的備援，也能立即補齊財報去年同期');
+  // 交易設定
+  const vm = (() => { try { return volumeModeParams(); } catch { return { name: '嚴選' }; } })();
+  add('mode', 'info', '訊號數量模式', `${vm.name}${edgeGateOn() ? '・優勢閘門開啟' : '・優勢閘門關閉'}`, '訊號太少可改「平衡」；放寬的是品質門檻，不放寬停損與部位風控');
+  const lab = (() => { try { return swingLabResult(); } catch { return null; } })(), dl = (() => { try { return getStrategyRank(); } catch { return null; } })();
+  add('lab', lab && dl ? 'ok' : 'info', '實驗室', `波段 ${lab?.at || '未執行'}・當沖 ${dl?.at || '未執行'}`, lab && dl ? null : '電腦版在非盤中自動執行；手機不會自動跑');
+  // 系統
+  const sw = typeof navigator !== 'undefined' && navigator.serviceWorker?.controller;
+  add('sw', sw ? 'ok' : 'info', '自動更新', sw ? '已啟用（新版會自動套用）' : '尚未啟用（第一次開啟後重新整理一次即可）', null);
+  try { const u = storageUsage(); add('storage', u.totalMB >= 4.5 ? 'warn' : 'ok', '瀏覽器儲存空間', `${u.totalMB} MB（學習與設定 ${u.dataMB}、快取 ${u.cacheMB}）`, u.totalMB >= 4.5 ? '接近上限：到設定頁匯出備份；快取會自動清，學習資料優先保留' : null); } catch {}
+  return rows;
+}
+function setupCheckHTML() {
+  const rows = setupCheck();
+  const col = { ok: 'var(--bull)', warn: 'var(--yellow)', bad: 'var(--bear)', info: 'var(--text3)' };
+  const icon = { ok: '✓', warn: '⚠', bad: '✗', info: '·' };
+  const bad = rows.filter(r => r.level === 'bad').length, warn = rows.filter(r => r.level === 'warn').length;
+  return `<div style="font-size:0.84rem;font-weight:800">🧰 使用條件體檢 <span style="font-size:0.68rem;font-weight:400;color:${bad ? 'var(--bear)' : warn ? 'var(--yellow)' : 'var(--bull)'}">${bad ? `${bad} 項會影響交易` : warn ? `${warn} 項建議調整` : '全部正常'}</span></div>
+    ${rows.map(r => `<div style="display:flex;gap:8px;align-items:flex-start;padding:5px 0;border-top:1px solid rgba(255,255,255,0.04);font-size:0.72rem;line-height:1.5">
+      <span style="flex:none;width:16px;color:${col[r.level]};font-weight:800">${icon[r.level]}</span>
+      <div style="flex:1"><b style="color:var(--text1)">${r.name}</b>　<span style="color:var(--text2)">${r.state}</span>${r.fix ? `<br><span style="color:${col[r.level]}">→ ${r.fix}</span>` : ''}</div></div>`).join('')}`;
+}
+function renderSetupCheck() { const el = document.getElementById('setup-check-body'); if (el) { try { el.innerHTML = setupCheckHTML(); } catch (e) { el.innerHTML = `<div style="font-size:0.74rem;color:var(--text3)">體檢失敗：${e?.message || e}</div>`; } } }
+
 function todoItems() {
   const out = [];
   const add = (level, icon, txt, go) => out.push({ level, icon, txt, go });
+  try { for (const r of setupCheck().filter(x => x.level === 'bad')) add('bad', '🧰', `${r.name}：${r.state} — ${r.fix || ''}`, "navigateTo('settings')"); } catch {}
   try {
     for (const h of getHoldings()) {
       const r = checkHoldingExit(h); if (!r) continue;
@@ -5601,6 +5669,7 @@ function navigateTo(page, opts = {}) {
   if (page === 'holdings') renderHoldings();
   if (page === 'journal') { renderJournal(); renderAiSignals(); renderAiLossLearning(); renderPredAccuracy(); renderBacktest(); renderSwingLab(); }
   if (page === 'daytrade') renderDayTradePage();
+  if (page === 'settings') { try { renderSetupCheck(); } catch {} }
 
   // Apply filter from opts
   if (opts.filter) {
@@ -6366,6 +6435,7 @@ function loadSettings() {
   const sUM = document.getElementById('s-universe');
   if (sUM) sUM.value = localStorage.getItem('universe-mode') || 'auto';
   try { renderSourceAudit(); } catch {}
+  try { renderSetupCheck(); } catch {}
   const sTF = document.getElementById('s-timeframe');
   if (sTF) sTF.value = tf;
   const sR  = document.getElementById('s-refresh');
@@ -11977,51 +12047,59 @@ function entryQuality(s, m, p) {
   // 慢變數籌碼：外資持股比率上升、千張大戶增持 —— 比單日買賣超更難造假
   if (s._fgnTrend?.delta > 0) { chip += 3; chipTxt.push(`外資持股比率 +${s._fgnTrend.delta}pp`); }
   if (s._tdccTrend?.dir > 0) { chip += 3; chipTxt.push('千張大戶增持'); }
-  push('籌碼', Math.min(chip, 15), 15, chipTxt.join('＋') || '無明顯籌碼加持');
+  // 今日外資＋投信買超佔成交量：連買天數還沒累積出來時，至少看得到今天的買盤
+  const lotsToday = (s.ohlcv?.[s.ohlcv.length - 1]?.volume || 0) / 1000;
+  const netToday = (s.foreign ?? 0) + (s.investment ?? 0);
+  if (!(st?.dir > 0 && st.days >= 2) && lotsToday > 0 && netToday / lotsToday >= 0.05) { chip += 3; chipTxt.push(`今日外資＋投信買超佔量 ${(netToday / lotsToday * 100).toFixed(0)}%`); }
+  // 缺資料不等於沒籌碼：法人歷史還沒累積（剛安裝、新加入的成交熱門股、資料尚未公布）時給中性分，
+  // 先前一律 0 分 → 這些股票幾乎不可能到 A 級（與基本面「無資料＝中性」的原則不一致）
+  const instHistN = (instHistAll()[s.id] || []).length;
+  if (chip === 0 && instHistN < 2 && !s._fgnTrend && !s._tdccTrend && netToday >= 0) push('籌碼', 5, 15, '法人歷史累積中（中性，不加不減）');
+  else push('籌碼', Math.min(chip, 15), 15, chipTxt.join('＋') || '無明顯籌碼加持');
 
   // ⑨ 基本面（15）：營收趨勢／獲利品質／估值位階／財務體質 —— 推薦必須有基本面背書，不只看圖
   {
-    let fp = 0; const ft = []; let any = false;
+    let fp = 0; const ft = []; let any = false; let avail = 0;   // avail：有資料的項目的滿分合計
     const rev = s.rev, fin = s._fin;
     const pv = s._pePct || (s._fd?.pe > 0 ? peValuation(s.id, s._fd.pe) : null);
     if (rev?.yoy != null) {
-      any = true;
+      any = true; avail += 5;
       if (rev.yoy >= 20) { fp += 5; ft.push(`營收年增 +${rev.yoy.toFixed(0)}%（高成長）`); }
       else if (rev.yoy >= 0) { fp += 3; ft.push(`營收年增 +${rev.yoy.toFixed(0)}%`); }
       else if (rev.yoy > -10) { fp += 1; ft.push(`營收年減 ${Math.abs(rev.yoy).toFixed(0)}%`); }
       else ft.push(`營收年減 ${Math.abs(rev.yoy).toFixed(0)}%（衰退）`);
     }
     if (fin && (fin.netMargin != null || fin.roe != null)) {
-      any = true;
+      any = true; avail += 4;
       if (fin.netMargin != null && fin.netMargin < 0) ft.push(`本業虧損（淨利率 ${fin.netMargin.toFixed(1)}%）`);
       else if (fin.netMargin >= 8 || fin.roe >= 12) { fp += 4; ft.push(`獲利品質佳（淨利率 ${fin.netMargin?.toFixed(0) ?? '--'}%／ROE ${fin.roe?.toFixed(0) ?? '--'}%）`); }
       else { fp += 2; ft.push(`淨利率 ${fin.netMargin?.toFixed(0) ?? '--'}%`); }
     }
     if (pv && !pv.insufficient) {
-      any = true;
+      any = true; avail += 4;
       if (pv.zone === 'low') { fp += 4; ft.push(`本益比 ${pv.pe}x 在自身歷史低檔（第 ${pv.pct} 百分位，估值有保護）`); }
       else if (pv.zone === 'mid') { fp += 2; ft.push(`本益比 ${pv.pe}x 中檔`); }
       else ft.push(`本益比 ${pv.pe}x 在歷史高檔（第 ${pv.pct} 百分位，估值無保護）`);
     } else if (s._fd?.pe > 0) {
-      any = true;
+      any = true; avail += 3;
       if (s._fd.pe < 15) { fp += 3; ft.push(`本益比 ${s._fd.pe.toFixed(1)}x 偏低`); }
       else if (s._fd.pe < 25) { fp += 2; ft.push(`本益比 ${s._fd.pe.toFixed(1)}x`); }
       else ft.push(`本益比 ${s._fd.pe.toFixed(1)}x 偏高`);
     }
     const ftQ = s._finTrend;
     if (ftQ && !ftQ.pending) {
-      any = true;
+      any = true; avail += 3;
       if (ftQ.turnaround || (ftQ.epsYoY != null && ftQ.epsYoY >= 20)) { fp += 3; ft.push(ftQ.turnaround ? 'EPS 轉虧為盈' : `EPS 年增 ${ftQ.epsYoY}%`); }
       else if (ftQ.turnLoss || (ftQ.epsYoY != null && ftQ.epsYoY <= -30)) ft.push(ftQ.turnLoss ? 'EPS 轉盈為虧' : `EPS 年減 ${Math.abs(ftQ.epsYoY)}%`);
     }
     if (fin?.debtRatio != null) {
-      any = true;
+      any = true; avail += 2;
       if (fin.debtRatio < 50) { fp += 2; ft.push(`負債比 ${fin.debtRatio.toFixed(0)}%`); }
       else if (fin.debtRatio >= 70) ft.push(`負債比 ${fin.debtRatio.toFixed(0)}% 偏高`);
       else fp += 1;
     }
     if (!any) push('基本面', 6, 15, '無基本面資料（中性，不加不減）');
-    else push('基本面', Math.min(fp, 15), 15, ft.join('、'));
+    else push('基本面', Math.min(15, Math.round(fp / Math.max(avail, 1) * 15)), 15, ft.join('、'));
   }
 
   // ⑦ 訊號一致性（10）
@@ -12437,7 +12515,9 @@ function evalEntry(s, env) {
   // 三根支柱（缺兩根就不是波段單，是賭）：籌碼支撐／基本面不拖後腿／題材討論度
   const pillars = [];
   const stX = instStreak(s.id);
-  if ((stX?.dir > 0 && stX.days >= 2) || s._tdccTrend?.dir > 0 || s._fgnTrend?.delta > 0 || whaleFor(s.id)) pillars.push('chips');
+  const lotsX = (s.ohlcv?.[s.ohlcv.length - 1]?.volume || 0) / 1000, netX = (s.foreign ?? 0) + (s.investment ?? 0);
+  // 籌碼支柱：連買 ≥2 日、大戶增持、外資持股上升、大戶訊號，或「今天外資＋投信買超 ≥ 成交量 5%」（連買歷史還沒累積時也看得到）
+  if ((stX?.dir > 0 && stX.days >= 2) || s._tdccTrend?.dir > 0 || s._fgnTrend?.delta > 0 || whaleFor(s.id) || (lotsX > 0 && netX / lotsX >= 0.05)) pillars.push('chips');
   const revOk = !(s.rev?.yoy != null && s.rev.yoy <= -10) && !(s._fin?.netMargin != null && s._fin.netMargin < 0);
   if (revOk && (s.rev?.yoy != null || s._fin?.grossMargin != null)) pillars.push('fund');
   const nsStk = _newsSignals?.stocks?.[s.id]?.score ?? 0;
@@ -14301,9 +14381,11 @@ async function sendTelegram(token, chatId, text, opts = {}) {
       signal: AbortSignal.timeout(8000),
     });
     const data = await res.json();
+    try { localStorage.setItem('tg-last', JSON.stringify({ at: Date.now(), ok: !!data.ok, err: data.ok ? null : String(data.description || 'unknown').slice(0, 120) })); } catch {}
     if (data.ok) { if (!opts.quiet) showToast('Telegram 傳送成功！', 'success'); return true; }
     else { if (!opts.quiet) showToast('Telegram 錯誤: ' + (data.description || 'unknown'), 'error'); return false; }
   } catch (e) {
+    try { localStorage.setItem('tg-last', JSON.stringify({ at: Date.now(), ok: false, err: '連線失敗（網路或 Telegram 被擋）' })); } catch {}
     if (!opts.quiet) showToast('Telegram 連線失敗', 'error'); return false;
   }
 }
