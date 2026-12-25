@@ -46,10 +46,44 @@ async function getMisCookie(ua) {
   return null;
 }
 
+const allowed = u => typeof u === 'string' && ALLOW.some(re => re.test(u));
+
+// 安全：代理的回應一律不能在本站網域「被當成網頁執行」。
+// 先前上游回 text/html 就原樣以 text/html 回傳，加上 redirect: 'follow'（Google News 連結會轉址到任意網站），
+// 一個精心構造的連結就能讓外部網頁在本站網域執行、讀走 localStorage 裡的 Telegram／FinMind 金鑰。
+function safeHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.setHeader('Referrer-Policy', 'no-referrer');
+}
+// 只跟隨「目的地仍在白名單內」的轉址（最多 3 次）
+async function fetchAllowed(url, opts) {
+  let cur = url;
+  for (let i = 0; i < 4; i++) {
+    const r = await fetch(cur, { ...opts, redirect: 'manual' });
+    if (r.status < 300 || r.status >= 400) return r;
+    const loc = r.headers.get('location');
+    if (!loc) return r;
+    const next = new URL(loc, cur).toString();
+    if (!allowed(next)) { const e = new Error('redirect target not allowed'); e.code = 'REDIRECT'; throw e; }
+    cur = next;
+  }
+  throw new Error('too many redirects');
+}
+
 export default async function handler(req, res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  safeHeaders(res);
+  // 只服務本站頁面：其他網站的瀏覽器請求（帶 Origin）一律拒絕，避免別人拿本站代理去打 Yahoo、把共用 IP 打到被限流
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (origin) {
+    let oh = null; try { oh = new URL(origin).host; } catch {}
+    if (oh !== host && !/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(oh || '')) { res.status(403).json({ error: 'origin not allowed' }); return; }
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
   const url = req.query.url;
-  if (!url || !ALLOW.some(re => re.test(url))) {
+  if (!allowed(url)) {
     res.status(400).json({ error: 'url not allowed' });
     return;
   }
@@ -66,14 +100,13 @@ export default async function handler(req, res) {
   }
 
   try {
-    const doFetch = () => fetch(url, {
+    const doFetch = () => fetchAllowed(url, {
       headers: {
         'User-Agent': UA,
         'Accept': 'application/json, text/xml, text/html, */*',
         'Accept-Language': 'zh-TW,zh;q=0.9,en;q=0.8',
         ...extra,
       },
-      redirect: 'follow',
       signal: AbortSignal.timeout(9000),
     });
     let upstream = await doFetch();
@@ -90,9 +123,11 @@ export default async function handler(req, res) {
     // 即時報價絕不可快取：CDN 快取 2 分鐘會讓「每 15 秒更新」實際變成 2 分鐘一次。
     // 其餘來源維持 CDN 快取 2 分鐘 + 過期後 10 分鐘內先回舊值背景更新。
     res.setHeader('Cache-Control', isMIS ? 'no-store, max-age=0' : 's-maxage=120, stale-while-revalidate=600');
-    res.setHeader('Content-Type', upstream.headers.get('content-type') || 'text/plain; charset=utf-8');
+    // 網頁類型一律降為純文字（前端只讀 JSON／XML／CSV 文字，從不需要以網頁顯示）
+    const ct = upstream.headers.get('content-type') || 'text/plain; charset=utf-8';
+    res.setHeader('Content-Type', /html|javascript|svg|xhtml/i.test(ct) ? 'text/plain; charset=utf-8' : ct);
     res.status(upstream.status).send(body);
   } catch (e) {
-    res.status(502).json({ error: 'upstream failed', detail: String((e && e.message) || e) });
+    res.status(e && e.code === 'REDIRECT' ? 400 : 502).json({ error: e && e.code === 'REDIRECT' ? 'redirect not allowed' : 'upstream failed' });
   }
 }

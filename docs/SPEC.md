@@ -113,7 +113,14 @@
 - **儲存空間保護**：`guardStorage()` 包住 `Storage.prototype.setItem`，非快取鍵寫入失敗時先淘汰快取再重試，仍失敗記系統事件；資料更新度列顯示 `storageUsage()`（總量／學習與設定／快取）。
 - **證據家族日評清理**：已離開掃描清單且超過 8 個交易日的列直接結案，不再永遠掛著占空間。
 
+## 12c. 安全
+- **代理（api/proxy.js）**：網址必須是字串且符合白名單；轉址改 `redirect: 'manual'`，只跟隨目的地仍在白名單內的轉址（最多 3 次，Google News 連結會轉址到任意網站）；回應一律 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`，上游若是 HTML／JS／SVG 一律降為 text/plain（避免外部網頁以本站網域執行、讀走 localStorage 的金鑰）；帶 Origin 的請求只接受本站與 localhost（避免他站借用代理打 Yahoo、把共用 IP 打到限流）。`tests/proxy.test.mjs` 涵蓋。
+- **外部文字**：新聞標題、來源在 `fetchNewsRSS` 進站時以 `cleanText()` 把 `< > " ' \` & 換成全形，連結以 `cleanLink()` 只收 https 且不含引號等字元（舊快取讀取時也消毒）。
+- **Telegram 純文字**：`sendTelegram` 不再用 HTML 模式（先前訊息只要含 & 或 <，例如「S&P 500」，就整則被拒收）；`stockViewText` 不再跳脫。
+- **備份與匯入**：`exportSettings` 預設不含 `SECRET_KEYS`（Telegram Token／Chat ID、FinMind token），需確認才放入；`importSettings` 只收白名單鍵與字串值，股票清單類只收合法代號並清掉名稱中的網頁語法；`addCustomStock` 只收 4~6 位代號。
+- **當沖跨日**：`checkHoldingExit` 對 `kind === 'day'` 且建立日早於今天的持倉一律 `exit`（當沖不留倉），持倉卡、待辦、跟單表、Telegram 一致。
+
 ## 13. 測試框架（Node，無相依）
-**真實瀏覽器檢查**：`bash tests/browser.sh` 以本機靜態伺服器＋Chromium 載入網站，攔截自家代理的 Yahoo 日 K 請求回傳產生的價格序列，完整掃描後逐頁切換（桌機與 iPhone 視窗），任何未捕捉錯誤或 console.error 即失敗。單元測試抓不到的畫面層錯誤（例如個股頁面板在無本益比時拋錯）靠這支抓。
+**真實瀏覽器檢查**：`bash tests/browser.sh` 先跑 `browser_check.cjs`（空狀態，桌機＋iPhone），再跑 `browser_flows.cjs`（塞入持倉、模擬單、當沖單、預測紀錄後，跑全部 render、持倉詳情、推薦卡、三份 Telegram 報告與盤中提醒、13 個 Telegram 指令、儲存設定、匯出、個股頁）。兩支都以本機靜態伺服器＋Chromium 載入網站，攔截自家代理的 Yahoo 日 K 請求回傳產生的價格序列，完整掃描後逐頁切換（桌機與 iPhone 視窗），任何未捕捉錯誤或 console.error 即失敗。單元測試抓不到的畫面層錯誤（例如個股頁面板在無本益比時拋錯）靠這支抓。
 **已收進倉庫**：`bash tests/run_all.sh` 會先 `node --check` 三支 JS，再逐一跑 `tests/*.test.js`（`tests/run_ob.cjs` 為框架；package.json 是 ES module，所以框架用 .cjs）。新增測試就在 `tests/` 放一個 `xxx.test.js`。`.vercelignore` 排除 tests/ 與 docs/，不會部署出去。
 建立 `run_ob.js`：以 Proxy 模擬 `localStorage`（`Object.keys` 需回傳已存鍵）、`document.getElementById` 回傳空元素、`fetch` 拒絕、`setInterval` 無作用；讀取三支 JS 與測試檔串成一個字串 `eval`，提供 `T(name, cond)`／`done(label)`／`synthBars()`／`mkStock()`。測試以 `inner_*.js` 分主題（冒煙、進場門檻、歷史抓取、訊號卡、持倉卡、準確度、實驗室、策略庫、風控、調參）。
