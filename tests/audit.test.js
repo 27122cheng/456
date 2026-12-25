@@ -72,6 +72,18 @@
   let panelErr = null;
   try { await renderAnalysisPanels(sv, null); } catch (e) { panelErr = String(e && e.message || e); }
   T('stock analysis panels do not crash without P/E', panelErr === null, panelErr);
+  // 6) 當沖單跨日 → 一律建議出場
+  localStorage.clear();
+  outlookData.norm = 10; outlookData.regime = { kind: 'trend', confidence: 0.6, vol: { level: 'mid' }, comps: [] };
+  allStocks = [mkStock('4200', 'DT', 'PCB', synthBars(150, { drift: 0.3, vol: 1, seed: 77, volume: 3e6 }))];
+  const dtPx = allStocks[0].analysis.price;
+  const dtOld = { id: '4200', name: 'DT', entry: dtPx * 0.98, stop: dtPx * 0.9, kind: 'day', addedAt: '2026-01-05' };
+  const dtR = checkHoldingExit(dtOld);
+  T('overnight day trade flagged exit', dtR.level === 'exit' && /當沖單已跨日/.test(dtR.reasons[0]), dtR && [dtR.level, dtR.reasons[0]]);
+  const same = checkHoldingExit({ ...dtOld, addedAt: twClock().date });
+  T('same-day day trade not forced out', !(same.reasons[0] || '').includes('跨日'));
+  localStorage.setItem('my-holdings', JSON.stringify([dtOld]));
+  T('action block says sell for overnight day trade', /🔴 賣出 DT\(4200\).*當沖單已跨日/.test(actionBlockLines().lines.join('\n')));
   localStorage.clear();
   done('全站體檢修正');
   process.exit(process.exitCode || 0);

@@ -93,10 +93,12 @@
   allStocks.forEach(s => { s._fd = { pe: 15 }; });
   const oP = fetchPEByDate; let pecalls = 0;
   fetchPEByDate = async () => { pecalls++; const o = {}; allStocks.forEach((s, i) => { o[s.id] = 12 + i; }); return o; };
+  const oMO = isMarketOpenTW; isMarketOpenTW = () => false;   // 盤中不補（設計如此），測試固定在盤後
   const pf = await backfillPeHist(5, 20);
+  isMarketOpenTW = oMO;
   const ph = JSON.parse(localStorage.getItem('pe-hist'));
   T('pe backfill writes compact tuples', pf === 5 && pecalls === 5 && Array.isArray(ph['2301'][0]) && ph['2301'].length === 5, { pf, sample: ph['2301']?.slice(0, 2) });
-  T('pe-days recorded', JSON.parse(localStorage.getItem('pe-days')).length === 5);
+  T('pe-days recorded', (JSON.parse(localStorage.getItem('pe-days') || '[]')).length === 5);
   fetchPEByDate = oP;
 
   // 7) 全市場漲跌家數

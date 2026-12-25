@@ -6453,9 +6453,15 @@ const SYNC_KEYS = [
   'regime-kind-hist', 'regime-kind-eff', 'tg-update-offset', 'learn-log', 'cut-adj-last', 'picks-prev', 'mkt-hist-model', 'event-react',
 ];
 
+const SECRET_KEYS = ['tg-token', 'tg-chatid', 'finmind-token'];
 function exportSettings() {
   const data = {};
+  // 金鑰（Telegram Bot Token／Chat ID、FinMind token）預設不放進備份：備份檔常被傳給別人或上傳雲端，
+  // 拿到 Bot Token 的人就能用你的機器人發訊息、讀你的指令
+  let withSecrets = false;
+  try { withSecrets = SECRET_KEYS.some(k => localStorage.getItem(k)) && confirm('備份檔要包含 Telegram 與 FinMind 金鑰嗎？\n\n只在「自己的另一台裝置」還原時才選「確定」；要傳給別人或上傳雲端請選「取消」。'); } catch {}
   for (const k of SYNC_KEYS) {
+    if (!withSecrets && SECRET_KEYS.includes(k)) continue;
     const v = localStorage.getItem(k);
     if (v != null) data[k] = v;
   }
@@ -6479,8 +6485,18 @@ function importSettings(event) {
       const data = payload?.data;
       if (!data || typeof data !== 'object') throw new Error('格式不符');
       let n = 0;
-      for (const [k, v] of Object.entries(data)) {
+      for (const [k, v0] of Object.entries(data)) {
         if (!SYNC_KEYS.includes(k)) continue;   // 只還原白名單，避免匯入異常鍵值
+        if (typeof v0 !== 'string') continue;
+        let v = v0;
+        // 股票名稱會直接顯示在畫面上：別人給的備份檔可能夾帶網頁語法，匯入時就清掉
+        if (['custom-stocks', 'auto-stocks', 'my-holdings', 'longterm-list'].includes(k)) {
+          try {
+            const arr = JSON.parse(v);
+            if (!Array.isArray(arr)) continue;
+            v = JSON.stringify(arr.filter(x => x && /^\d{4,6}[A-Z]?$/.test(String(x.id || ''))).map(x => ({ ...x, name: cleanText(x.name ?? x.id), sector: x.sector != null ? cleanText(x.sector) : x.sector })));
+          } catch { continue; }
+        }
         localStorage.setItem(k, v);
         n++;
       }
@@ -7271,8 +7287,9 @@ function getStockList() {
 
 function addCustomStock() {
   const input = document.getElementById('add-stock-input');
-  const id = input.value.trim();
+  const id = input.value.trim().toUpperCase();
   if (!id) return;
+  if (!/^\d{4,6}[A-Z]?$/.test(id)) { showToast('請輸入股票代號（4~6 位數字，例如 2330）', 'error'); return; }
   const list = getStockList();
   if (list.find(s => s.id === id)) { showToast('股票已在清單中', 'info'); input.value = ''; return; }
   list.push({ id, name: id, sector: '自訂' });
@@ -10632,6 +10649,12 @@ function checkHoldingExit(h) {
   if (h.trailNote) reasons.push(`🔒 ${h.trailNote}`);
   if (price <= stopAdj) { level = 'exit'; reasons.push(`跌破停損 ${stopAdj}`); }
   if (m && m.dir <= -1) { level = 'exit'; reasons.push(`研判轉為「${m.stance}」，多方結構失效`); }
+  // 當沖單跨日：當沖紀律是收盤前出清；留到隔天就是把已知風險換成隔夜跳空風險（先前這裡完全沒檢查，各處都顯示「續抱」）
+  if (h.kind === 'day' && h.addedAt && h.addedAt < twClock().date) {
+    level = 'exit';
+    const n = tradingDaysBetween(h.addedAt, twClock().date);
+    reasons.unshift(`當沖單已跨日${n ? `（${n} 個交易日）` : ''} — 當沖不留倉，今天開盤後出清；若要改成波段持有，請刪除後以長線單重新記錄並設停損`);
+  }
   if (a.ema20 && price < a.ema20 && a.ema50 && price < a.ema50) {
     if (level !== 'exit') level = 'watch';
     reasons.push('跌破 EMA20 與 EMA50，短中期均線雙破');
@@ -13991,7 +14014,7 @@ function stockViewText(s) {
     }
   } catch {}
   L.push('⚠ 僅供參考，非投資建議');
-  return tgEsc(L.join('\n'));
+  return L.join('\n');   // Telegram 已改純文字，不再需要跳脫
 }
 const TG_HELP = `🤖 可用指令（代號或中文名皆可）
 買 2330 890 2　→ 記錄長線持倉（張數可省）
@@ -14220,7 +14243,8 @@ async function sendTelegram(token, chatId, text, opts = {}) {
   try {
     const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
+      // 純文字：先前用 HTML 模式，訊息裡只要出現 & 或 <（新聞「S&P 500」「AT&T」）就整則被拒收、靜靜漏掉
+      body: JSON.stringify({ chat_id: chatId, text: String(text ?? '').slice(0, 4096), disable_web_page_preview: true }),
       signal: AbortSignal.timeout(8000),
     });
     const data = await res.json();

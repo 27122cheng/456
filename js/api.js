@@ -2456,12 +2456,19 @@ async function fetchMTFSignals(stockId, dailyBars = null) {
 
 const _newsMemo = {};
 
+// 新聞是外部網站寫的文字：標題裡的 < > & " ' 會被當成網頁語法執行（XSS），連結也可能夾帶程式碼。
+// 進站時就換成全形符號、連結只收 https —— 之後不管放進網頁、推薦理由還是 Telegram 都安全。
+function cleanText(t) { return String(t ?? '').replace(/[<>"'`&\\]/g, ch => ({ '<': '＜', '>': '＞', '"': '＂', "'": '’', '`': '‘', '&': '＆', '\\': '＼' })[ch]).replace(/[\u0000-\u001f]/g, ' ').trim(); }
+function cleanLink(u) { const s = String(u ?? '').trim(); return /^https:\/\/[^\s"'<>`\\]+$/.test(s) ? s : ''; }
+function cleanNewsItem(n) { return n ? { ...n, headline: cleanText(n.headline), source: cleanText(n.source), link: cleanLink(n.link) } : n; }
+
 async function fetchNewsRSS(query, limit = 7) {
   // 盤中新聞要及時：交易時段快取縮至 10 分鐘，其餘 30 分鐘
   const newsTtl = (typeof isMarketOpenTW === 'function' && isMarketOpenTW()) ? 10 * 60 * 1000 : 30 * 60 * 1000;
   if (_newsMemo[query] && memoFresh('news:' + query, newsTtl)) return _newsMemo[query];
   const key = `cache:news:${query}`;
-  const cached = cacheGet(key, newsTtl);
+  const cachedRaw = cacheGet(key, newsTtl);
+  const cached = Array.isArray(cachedRaw) ? cachedRaw.map(cleanNewsItem) : cachedRaw;   // 舊快取也要消毒
   if (cached) { _newsMemo[query] = cached; memoStamp('news:' + query); return cached; }
 
   const url = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}+when:7d&hl=zh-TW&gl=TW&ceid=TW:zh-Hant`;
@@ -2483,7 +2490,7 @@ async function fetchNewsRSS(query, limit = 7) {
         ts: pub.getTime(),   // 供「假日期間發布」等時間篩選使用
         ...classifyNewsDirection(headline),
       };
-    }).filter(n => n.headline);
+    }).map(cleanNewsItem).filter(n => n.headline);
     if (items.length) { _newsMemo[query] = items; memoStamp('news:' + query); cacheSet(key, items); return items; }
     return null;
   } catch { return null; }
