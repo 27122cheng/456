@@ -25,6 +25,17 @@
 - 證據家族化：每家族貢獻設上限（`FAMILY_CAP`，可由 `familyCapAdj` 依命中率校正）；方向＝家族貢獻和；一致性在家族間計算；信心＝一致性 × 家族數／5。
 - 主力誘多／洗盤判別 `trapAnalysis`：位置、量價、假突破、情緒、籌碼、後續六面向，輸出誘多／留意／洗盤／無。
 
+## 4b. 量價分佈型態（Volume / Market Profile）
+- `profileStudy(ohlcv)`（indicators.js，`calculateScore` 產出 `a.prof`）：以 60 日日 K、24 桶、成交量平均攤在當日高低區間（與 `volumeProfile` 同一份計算，價位取到 0.01）。
+  - ① 分布形態 `shape`：`double`（兩個成交峰相隔 ≥ 1/4 區間、中間有深谷，`sepLvn` 為斷層價）、`thin`（分布平均且 60 日淨走幅 ≥ 區間 70%＝單邊趨勢）、`P`（POC 在上 38%、上半部量 ≥58%）、`b`（相反）、其餘 `D`（平衡）。
+  - ② `pocMig`：近 20 日 POC 對前 20 日 POC，±2% 以上判上移／下移。
+  - ③ `lvn`／`hvn`（平滑後的谷／峰，含邊界桶）、`lvnAbove`／`lvnBelow`。
+  - ④ `naked`：最近 12 個完整週的週 POC，之後沒有任何 K 棒觸及者（`nakedAbove`／`nakedBelow` 取最近）；`poorHigh`／`poorLow`：近 20 日極值有 ≥2 根 K 幾乎同價且無影線（拍賣未完成）；`tail`：近 5 根在 20 日高低點附近、振幅 ≥1.1×均幅且影線 ≥ 一半。
+- 研判證據（量能家族，命中率由家族校正自動調整份量）：P／b／雙重分布配合現價位置、POC 遷移、尾部給分；D 形、細長、裸 POC、平頂平底寫入註記。
+- 進場計畫：裸 POC 與平頂前高加入目標候選；停損依據寫出尾部低點／VAL，停損貼近 POC 或在平底正上方時警示。
+- 當沖：`dayValueContext(s)` 用累積的昨日 5 分 K 算價值區（`intradayValueArea`），今天站在價值區上方（最近 3 根至少 2 根收在外）做多加分、跌在下方不做多（做空反之），寫入理由。
+- 個股頁 `profileHTML()` 依四大類解說（只標最近的裸 POC），Telegram 個股看法加一行 `profileLine()`。日 K 是近似，真正的 Market Profile 需盤中逐筆。
+
 ## 5. 大盤看法與預測
 - `marketRegime()` 五成分：大盤技術結構 30%、國際連動 25%、市場寬度 20%（含寬度背離）、法人籌碼 15%（含期貨）、大盤量能 10%；`componentAccuracy()` 依歷史命中率調權重。
 - 盤性：趨勢／盤整／轉換（ADX＋Choppiness），**遲滯**：原判連 2 個交易日相同才切換；波動位階。

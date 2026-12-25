@@ -3388,6 +3388,23 @@ function buildManagerAnalysis(s) {
       notes.push(`價格位於價值區 ${a.vp.val}~${a.vp.vah} 內（區間震盪，等突破再表態）`);
     if (Math.abs(a.vp.pocDist) <= 1.5)
       notes.push(`貼近最大量價位 POC ${a.vp.poc} — 多空成本密集區，易來回洗盤`);
+    // 量價分佈型態（形態／POC 遷移／裸 POC／平頂平底／尾部）
+    const pf = a.prof;
+    if (pf) {
+      if (pf.shape === 'P') { if (price >= pf.poc) add(0.6, 1, `量價 P 形且站在 POC ${pf.poc} 之上 — 買方在高檔被接受`); else add(0.6, -1, `量價 P 形但跌回 POC ${pf.poc} 之下 — 高檔密集區轉為壓力`); }
+      else if (pf.shape === 'b') { if (price <= pf.poc) add(0.6, -1, `量價 b 形且在 POC ${pf.poc} 之下 — 多頭撤退、成交集中在低檔`); else if (pf.position === 'above') add(0.5, 1, `量價 b 形但已站回價值區上緣 ${pf.vah} — 低檔換手完成後轉強`); }
+      else if (pf.shape === 'double' && pf.sepLvn) { if (price > pf.sepLvn) add(0.5, 1, `量價雙重分布，價格在上方分布（斷層 ${pf.sepLvn} 之上）— 新的價值區已在高處建立`); else add(0.5, -1, `量價雙重分布，價格落在下方分布（斷層 ${pf.sepLvn} 之下）`); }
+      else if (pf.shape === 'D') notes.push(`量價 D 形平衡：價值區 ${pf.val}~${pf.vah}，區間內高出低進，離開價值區且站穩才算表態`);
+      else if (pf.shape === 'thin') notes.push('量價細長分布：單邊趨勢中，回檔常停在低量斷層（LVN）而不是密集區');
+      if (pf.pocMig?.dir > 0) add(0.7, 1, `POC 由 ${pf.pocMig.from} 上移到 ${pf.pocMig.to}（+${pf.pocMig.pct}%）— 價值區往上搬，買方主導`);
+      else if (pf.pocMig?.dir < 0) add(0.7, -1, `POC 由 ${pf.pocMig.from} 下移到 ${pf.pocMig.to}（${pf.pocMig.pct}%）— 價值區往下搬，賣方主導`);
+      if (pf.tail?.type === 'buy') add(0.6, 1, `低點 ${pf.tail.price} 留下長下影尾部（${String(pf.tail.time).slice(5)}）— 買方拒絕更低價`);
+      else if (pf.tail?.type === 'sell') add(0.6, -1, `高點 ${pf.tail.price} 留下長上影尾部（${String(pf.tail.time).slice(5)}）— 賣方拒絕更高價`);
+      if (pf.nakedAbove && pf.nakedAbove.price <= price * 1.08) notes.push(`上方有未回測的週 POC ${pf.nakedAbove.price}（${pf.nakedAbove.week} 週）— 常被拉回測試，是潛在目標`);
+      if (pf.nakedBelow && pf.nakedBelow.price >= price * 0.95) notes.push(`下方有未回測的週 POC ${pf.nakedBelow.price}（${pf.nakedBelow.week} 週）— 回檔時的磁吸位`);
+      if (pf.poorHigh && pf.poorHigh.price <= price * 1.06) notes.push(`前高 ${pf.poorHigh.price} 是平頂（${pf.poorHigh.n} 根同價、無上影）— 拍賣未完成，常被再測甚至突破，不當強壓力`);
+      if (pf.poorLow && pf.poorLow.price >= price * 0.94) notes.push(`前低 ${pf.poorLow.price} 是平底（${pf.poorLow.n} 根同價、無下影）— 常被回測，停損別放在它正上方`);
+    }
     else
       notes.push(`最大量價位 POC ${a.vp.poc}（現價${a.vp.pocDist > 0 ? '高於' : '低於'} ${Math.abs(a.vp.pocDist)}%），回測時具磁吸力`);
   }
@@ -3776,6 +3793,14 @@ function buildEntryPlan(s, m, opts = {}) {
   // 跳空頻繁的股票：停損常以更差的開盤價成交，事前講清楚，部位也該比計畫再小一點
   try { const gf = setupProfile(s).gapFreq; if (gf != null && gf >= 0.08) stopBasis.push(`⚠ 此股近 120 日有 ${(gf * 100).toFixed(0)}% 交易日開盤跳空 ≥3%，停損可能被跳過、以開盤價成交 — 實際虧損可能大於 ${riskPct.toFixed(1)}%`); } catch {}
   // 訂單塊支撐：停損若已在多方 OB 之下，代表「大單建倉區被吃掉」才認賠，邏輯更乾淨
+  // 量價位置：停損在價值區下緣／尾部低點之下較乾淨；落在 POC 密集區內容易被來回洗掉
+  if (a.prof) {
+    const pf = a.prof;
+    if (pf.tail?.type === 'buy' && stop < pf.tail.price) stopBasis.push(`低於長下影尾部 ${pf.tail.price}（買方拒絕的價位被跌破才停損）`);
+    else if (pf.val && stop < pf.val && pf.val < lo) stopBasis.push(`低於價值區下緣 VAL ${pf.val}（跌出價值區＝換手結構轉弱）`);
+    if (Math.abs(stop - pf.poc) / pf.poc <= 0.01) stopBasis.push(`⚠ 停損貼近 POC ${pf.poc}（成交最密集處），易被來回洗掉 — 可考慮放到 ${pf.lvnBelow && pf.lvnBelow < stop ? `低量斷層 ${pf.lvnBelow}` : '密集區下方'} 之下並縮小部位`);
+    if (pf.poorLow && stop > pf.poorLow.price && stop - pf.poorLow.price <= (lo - stop)) stopBasis.push(`⚠ 下方平底 ${pf.poorLow.price} 常被回測，停損在它上方容易被掃到`);
+  }
   if (a.ob?.support) stopBasis.push(stop < a.ob.support.bottom
     ? `低於多方訂單塊 ${a.ob.support.bottom}~${a.ob.support.top}（該區大單被吃光才停損）`
     : `⚠ 停損落在多方訂單塊 ${a.ob.support.bottom}~${a.ob.support.top} 之內，易被該區震盪掃出`);
@@ -3800,6 +3825,9 @@ function buildEntryPlan(s, m, opts = {}) {
   if (a.ob?.resist && a.ob.resist.bottom > price * 1.015) resList.push({ v: +a.ob.resist.bottom.toFixed(2), why: '空方訂單塊下緣' });
   if (a.vp?.vah > price * 1.015) resList.push({ v: +a.vp.vah.toFixed(2), why: '價值區上緣 VAH' });
   if (a.vp?.poc > price * 1.015) resList.push({ v: +a.vp.poc.toFixed(2), why: '最大量價位 POC' });
+  // 量價痕跡：未回測的週 POC 有磁吸力、平頂前高是未完成的拍賣 —— 都是價格常回去的地方，適合當目標
+  if (a.prof?.nakedAbove?.price > price * 1.015) resList.push({ v: a.prof.nakedAbove.price, why: '未回測週 POC（磁吸目標）' });
+  if (a.prof?.poorHigh?.price > price * 1.015) resList.push({ v: a.prof.poorHigh.price, why: '平頂前高（拍賣未完成，常被再測）' });
   resList.sort((x, y) => x.v - y.v);
   // 合併過近的壓力（相差 <1% 視為同一區，避免目標一與目標二顯示同價位）
   const merged = [];
@@ -10926,6 +10954,23 @@ function overnightGapNote(s) {
 // ── 開盤區間突破（ORB）：當沖的盤中執行訊號 ───────────────────────────────
 // 開盤前 30 分鐘（09:00~09:29）高低點畫出區間：帶量站上上緣才追多、
 // 跌破下緣放棄。昨晚選的股要不要進，開盤半小時後由這個區間決定。
+// 昨日價值區（由累積的 5 分 K 計算）與今天價格的關係
+function dayValueContext(s) {
+  const today = twClock().date;
+  const bars = getIntradayBars(s.id, 5);
+  const days = [...new Set(bars.map(b => b.time.slice(0, 10)))].filter(d => d < today).sort();
+  const yd = days[days.length - 1]; if (!yd) return null;
+  const va = intradayValueArea(bars.filter(b => b.time.slice(0, 10) === yd)); if (!va) return null;
+  const px = s.analysis?.price; if (!(px > 0)) return null;
+  const tb = bars.filter(b => b.time.slice(0, 10) === today);
+  const holdN = tb.slice(-3).filter(b => px > va.vah ? b.close > va.vah : px < va.val ? b.close < va.val : true).length;
+  const state = px > va.vah && holdN >= 2 ? 'above' : px < va.val && holdN >= 2 ? 'below' : 'inside';
+  const txt = state === 'above' ? `站在昨日價值區上緣 ${va.vah} 之上（昨日 POC ${va.poc}）— 多方接受更高價，順勢做多`
+            : state === 'below' ? `跌在昨日價值區下緣 ${va.val} 之下（昨日 POC ${va.poc}）— 賣方主導，不做多`
+            : `在昨日價值區 ${va.val}~${va.vah} 內（POC ${va.poc}）— 區間盤，價值區內高出低進，不追突破`;
+  return { ...va, state, txt, date: yd };
+}
+
 function orbStatus(s) {
   const today = twClock().date;
   const bars = getIntradayBars(s.id, 5).filter(b => b.time.slice(0, 10) === today);
@@ -11172,6 +11217,12 @@ function computeDayTradePicksRaw() {
       if ((pick.side === 'long' && irs.strong) || (pick.side === 'short' && irs.weak)) pick.base += 6;
     }
     if (LF.needChips && !((pick.side === 'long' && net > 0) || (pick.side === 'short' && net < 0))) continue;
+    // 盤中量價：昨天 5 分 K 的價值區 vs 今天價格 —— 開在價值區上方且站穩＝多方接受新價格；回到價值區內＝區間盤
+    const dva = (() => { try { return dayValueContext(s); } catch { return null; } })();
+    if (dva) {
+      if (pick.side === 'long') { if (dva.state === 'above') pick.base += 4; else if (dva.state === 'below') continue; }
+      else { if (dva.state === 'below') pick.base += 4; else if (dva.state === 'above') continue; }
+    }
     // 盤中 order flow：主動買賣方向與本單相反且強烈 → 不做（買盤不接手的突破最常失敗）
     const of = (() => { try { return orderFlowSummary(s); } catch { return null; } })();
     if (of) {
@@ -11208,6 +11259,7 @@ function computeDayTradePicksRaw() {
       `大盤：研判 ${mktNorm >= 0 ? '+' : ''}${mktNorm}（信心 ${(mktConf * 100).toFixed(0)}%）${mktSide === 0 ? ' — 方向不明，已提高選股標準' : `，本單為${long ? '順勢做多' : '順勢做空'}`}`,
     ];
     if (irs) why.push(`${irs.txt} — ${(pick.side === 'long' && irs.strong) || (pick.side === 'short' && irs.weak) ? '與大盤同向且明顯領先，選邊正確' : '方向一致但領先幅度普通'}`);
+    if (dva) why.push(`盤中量價：${dva.txt}`);
     if (of) why.push(`盤中 order flow：${of.txt} — ${((long && of.dir > 0) || (!long && of.dir < 0)) ? '主動買賣方向與本單一致' : of.dir === 0 ? '尚未明顯站隊，進場後若主動買盤轉弱即縮手' : '⚠ 與本單方向相反，部位減半'}`);
     else why.push('盤中 order flow：尚無足夠即時成交樣本（開盤後逐筆累積，屆時自動納入方向確認）');
     if (tpD && tpD.verdict !== 'none') why.push(`${tpD.txt.split(' —')[0]}${tpD.verdict === 'caution' && long ? ' — 做多部位減半、突破站穩再加' : ''}`);
@@ -13978,6 +14030,7 @@ function stockViewText(s) {
   L.push(`📊 ${s.name}(${s.id})　現價 ${a.price.toFixed(2)}${chg != null ? `（${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%）` : ''}${s._quoteTime ? `　${s._quoteTime.slice(0, 5)}` : ''}${s._staleDays >= STALE_LIMIT ? '　⚠ 資料過期' : ''}`);
   L.push(`研判：${v?.signal || '--'}／${m?.stance || '--'}（強度 ${m ? (m.dir >= 0 ? '+' : '') + m.dir.toFixed(1) : '--'}、一致性 ${m ? (m.agr * 100).toFixed(0) : '--'}%、信心 ${m ? Math.round(m.conf) : '--'}%）`);
   L.push(`數據：${dataLine(s)}`);
+  try { const pl = profileLine(s.analysis?.prof); if (pl) L.push(`量價分佈：${pl}`); } catch {}
   if (m?.bull?.length) L.push(`多方：${m.bull.slice(0, 3).map(x => x.split('（')[0]).join('・')}`);
   if (m?.bear?.length) L.push(`空方：${m.bear.slice(0, 2).map(x => x.split('（')[0]).join('・')}`);
   try { const tp = trapAnalysis(s); if (tp && tp.verdict !== 'none') L.push(`🪤 ${tp.txt.split(' —')[0]}`); } catch {}
@@ -14498,6 +14551,8 @@ function renderOrderFlow(s) {
 function renderVolumeProfile(s) {
   const el = document.getElementById('vp-body');
   if (!el || !s.ohlcv?.length) return;
+  const pf = s.analysis?.prof || (() => { try { return profileStudy(s.ohlcv); } catch { return null; } })();
+  if (pf) { el.innerHTML = profileHTML(s, pf); return; }
   const ohlcv = s.ohlcv;
   const price = s.analysis?.price ?? ohlcv[ohlcv.length - 1].close;
   const lo = Math.min(...ohlcv.map(d => d.low));
@@ -14534,6 +14589,51 @@ function renderVolumeProfile(s) {
       }).join('')}
     </div>
     <div style="padding:10px 14px;border-radius:8px;background:rgba(255,255,255,0.02);font-size:0.82rem;font-weight:600;color:${analysis.c};line-height:1.6">${analysis.t}</div>`;
+}
+
+function profileHTML(s, pf) {
+  const price = s.analysis?.price ?? s.ohlcv[s.ohlcv.length - 1].close;
+  const maxV = Math.max(...pf.bins.map(b => b.v), 1);
+  const rows = [...pf.bins].reverse().map(b => {
+    const here = price >= b.lo && price < b.hi;
+    // 只標最近的上下各一個裸 POC：多頭趨勢裡每週都會留下一個，全標反而看不出重點
+    const nk = [pf.nakedAbove, pf.nakedBelow].filter(Boolean);
+    const mark = [b.poc ? 'POC' : '', b.lvn ? 'LVN' : '', nk.some(n => n.price >= b.lo && n.price < b.hi) ? '裸POC' : ''].filter(Boolean).join('・');
+    const col = b.poc ? 'var(--blue)' : b.va ? 'rgba(0,212,255,0.45)' : 'rgba(255,255,255,0.18)';
+    return `<div style="display:flex;align-items:center;gap:6px;height:11px">
+      <span style="font-size:0.6rem;font-family:var(--mono);width:52px;text-align:right;color:${here ? 'var(--yellow)' : 'var(--text3)'};${here ? 'font-weight:700' : ''}">${b.lo.toFixed(1)}${here ? '◀' : ''}</span>
+      <div style="flex:1;height:9px;background:rgba(255,255,255,0.03);border-radius:2px;overflow:hidden"><div style="height:100%;width:${(b.v / maxV * 100).toFixed(0)}%;background:${col}"></div></div>
+      <span style="font-size:0.58rem;color:${b.lvn ? 'var(--yellow)' : 'var(--text3)'};width:58px">${mark}</span></div>`;
+  }).join('');
+  const sec = (t, items, none) => `<div style="margin-top:8px"><div style="font-size:0.72rem;font-weight:700;color:var(--text1)">${t}</div>${items.filter(Boolean).length ? items.filter(Boolean).map(x => `<div style="font-size:0.7rem;color:var(--text2);line-height:1.6">・${x}</div>`).join('') : `<div style="font-size:0.7rem;color:var(--text3)">・${none}</div>`}</div>`;
+  const pos = pf.position === 'above' ? '價格在價值區之上（換手結構偏多）' : pf.position === 'below' ? '價格在價值區之下（換手結構偏空）' : '價格在價值區內（區間）';
+  return `<div style="display:flex;gap:14px;flex-wrap:wrap">
+    <div style="flex:1;min-width:240px;display:flex;flex-direction:column;gap:2px">${rows}
+      <div style="font-size:0.6rem;color:var(--text3);margin-top:4px">近 60 日依價格統計成交量（深藍＝POC、淺藍＝價值區 70%、LVN＝低量斷層）。日 K 近似，盤中結構見當沖頁</div></div>
+    <div style="flex:1;min-width:240px">
+      ${sec('① 分布形態', [pf.shapeTxt], '資料不足')}
+      ${sec('② 價格運動', [pf.pocMig ? `POC ${pf.pocMig.dir > 0 ? '上移' : pf.pocMig.dir < 0 ? '下移' : '持平'}：${pf.pocMig.from} → ${pf.pocMig.to}（${pf.pocMig.pct >= 0 ? '+' : ''}${pf.pocMig.pct}%）${pf.pocMig.dir > 0 ? ' — 價值區往上搬，買方主導' : pf.pocMig.dir < 0 ? ' — 價值區往下搬，賣方主導' : ''}` : null], '資料不足 40 日，無法比較 POC 遷移')}
+      ${sec('③ 關鍵價位', [`POC ${pf.poc}・價值區 ${pf.val}~${pf.vah}・${pos}`,
+                          pf.lvnAbove ? `上方低量斷層 ${pf.lvnAbove} — 突破後常快速穿越到下一個密集區` : null,
+                          pf.lvnBelow ? `下方低量斷層 ${pf.lvnBelow} — 跌破後常快速下墜，停損放它下方較乾淨` : null], '—')}
+      ${sec('④ 留下的痕跡', [pf.nakedAbove ? `上方裸 POC ${pf.nakedAbove.price}（${pf.nakedAbove.week} 週，尚未回測）— 常被拉回測試，潛在目標` : null,
+                            pf.nakedBelow ? `下方裸 POC ${pf.nakedBelow.price}（${pf.nakedBelow.week} 週）— 回檔磁吸位` : null,
+                            pf.poorHigh ? `平頂前高 ${pf.poorHigh.price}（${pf.poorHigh.n} 根同價、無上影）— 拍賣未完成，常被再測或突破` : null,
+                            pf.poorLow ? `平底前低 ${pf.poorLow.price} — 常被回測，停損別放在正上方` : null,
+                            pf.tail ? `${pf.tail.type === 'buy' ? '下影' : '上影'}尾部 ${pf.tail.price}（${String(pf.tail.time).slice(5)}）— ${pf.tail.type === 'buy' ? '買方拒絕更低價，支撐' : '賣方拒絕更高價，壓力'}` : null], '目前沒有裸 POC、平頂平底或尾部')}
+    </div></div>`;
+}
+
+// 一句話版（Telegram 個股看法、數據列用）
+function profileLine(pf) {
+  if (!pf) return null;
+  const p = [{ P: 'P 形', b: 'b 形', D: 'D 形平衡', thin: '細長趨勢', double: '雙重分布' }[pf.shape] || pf.shape];
+  if (pf.pocMig?.dir) p.push(`POC ${pf.pocMig.dir > 0 ? '上移' : '下移'} ${pf.pocMig.pct}%`);
+  p.push(`價值區 ${pf.val}~${pf.vah}`);
+  if (pf.nakedAbove) p.push(`上方裸 POC ${pf.nakedAbove.price}`);
+  if (pf.poorHigh) p.push(`平頂 ${pf.poorHigh.price}`);
+  if (pf.tail) p.push(`${pf.tail.type === 'buy' ? '下影尾部' : '上影尾部'} ${pf.tail.price}`);
+  return p.join('・');
 }
 
 // ── 10 因子 AI 風險評估（個股頁）────────────────────────────────────────────
